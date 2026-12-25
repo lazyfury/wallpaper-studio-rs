@@ -2156,6 +2156,16 @@ fn apply_layer_action(shared: &Rc<RefCell<Shared>>, action: LayerAction, idx: us
     s.status = format!("Layer: {}", layer_action_label(action));
 }
 
+fn drain_menu_action(shared: &Rc<RefCell<Shared>>) -> bool {
+    let action = shared.borrow_mut().menu_action.take();
+    if let Some((action, idx)) = action {
+        apply_layer_action(shared, action, idx);
+        true
+    } else {
+        false
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AppLogic
 // ---------------------------------------------------------------------------
@@ -2853,9 +2863,8 @@ impl AppLogic for StudioApp {
         }
 
         // 3b. Drain a layer context-menu action (closes the menu + applies it).
-        if let Some((action, idx)) = self.shared.borrow_mut().menu_action.take() {
+        if drain_menu_action(&self.shared) {
             self.overlays.close_all();
-            apply_layer_action(&self.shared, action, idx);
         }
 
         // 4. Structural rebuild.
@@ -3317,6 +3326,18 @@ mod tests {
             "right click requests a context menu"
         );
         let _ = built;
+    }
+
+    #[test]
+    fn menu_action_deleting_text_layer_does_not_panic() {
+        let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+        assert_eq!(shared.borrow().project.layers[1].kind, "text");
+        shared.borrow_mut().menu_action = Some((LayerAction::Delete, 1));
+        assert!(drain_menu_action(&shared));
+        let s = shared.borrow();
+        assert_eq!(s.project.layers.len(), 2);
+        assert_eq!(s.selected, 1);
+        assert!(s.project.layers[1].text.starts_with("PROCEDURAL"));
     }
 
     #[test]

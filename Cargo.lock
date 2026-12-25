@@ -3600,7 +3600,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wp_app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "igui_app",
  "igui_backend_wgpu",
@@ -3622,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "wp_assets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "fontdb",
@@ -3633,7 +3633,7 @@ dependencies = [
 
 [[package]]
 name = "wp_core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3641,7 +3641,7 @@ dependencies = [
 
 [[package]]
 name = "wp_platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
@@ -3650,7 +3650,7 @@ dependencies = [
 
 [[package]]
 name = "wp_render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "igui_backend_wgpu",
