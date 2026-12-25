@@ -1,0 +1,12 @@
+[package]
+name = "wp_assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wp_core.workspace = true
+image.workspace = true
+resvg.workspace = true
+ab_glyph = "0.2"
+fontdb.workspace = true

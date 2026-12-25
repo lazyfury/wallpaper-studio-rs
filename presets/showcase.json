@@ -1,0 +1,47 @@
+{
+  "version": 2,
+  "canvas": { "width": 3840, "height": 2160 },
+  "global_shader": "res://shaders/post_processing.gdshader",
+  "global_shader_params": {},
+  "effects": [
+    { "type": "grain", "params": { "enabled": true, "amount": 0.06, "scale": 4.0 } },
+    { "type": "vignette", "params": { "enabled": true, "amount": 0.35, "softness": 0.55 } }
+  ],
+  "layers": [
+    {
+      "type": "background",
+      "shader_path": "res://shaders/aurora.gdshader",
+      "bg_type": "linear_gradient",
+      "color_a": "#050816ff",
+      "color_b": "#4fe3c1ff",
+      "angle": 0.4,
+      "opacity": 1.0,
+      "shader_params": { "scale": 1.6 }
+    },
+    {
+      "type": "text",
+      "text": "WALLPAPER\nSTUDIO",
+      "position": { "x": 0.5, "y": 0.41 },
+      "anchor": { "x": 0.5, "y": 0.5 },
+      "scale": { "x": 1.0, "y": 1.0 },
+      "rotation": 0.0,
+      "opacity": 1.0,
+      "font_size": 230,
+      "color": "#ffffffff",
+      "h_align": "center",
+      "shader_path": "res://shaders/text_gradient_fill.gdshader",
+      "shader_params": { "color_a": "#ffffffff", "color_b": "#8ef0dcff", "angle": 1.5708 }
+    },
+    {
+      "type": "text",
+      "text": "PROCEDURAL  ·  SHADER  ·  HIGH-RES",
+      "position": { "x": 0.5, "y": 0.62 },
+      "anchor": { "x": 0.5, "y": 0.5 },
+      "scale": { "x": 1.0, "y": 1.0 },
+      "opacity": 0.88,
+      "font_size": 46,
+      "color": "#a9c4d4ff",
+      "h_align": "center"
+    }
+  ]
+}

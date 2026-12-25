@@ -1,0 +1,43 @@
+{
+	"version": 1,
+	"canvas": {
+		"height": 2160,
+		"width": 3840
+	},
+	"background": {
+		"type": "linear_gradient",
+		"color_a": "#0d0d0dff",
+		"color_b": "#232323ff",
+		"angle": 0.785398006439209
+	},
+	"effects": [
+		{
+			"type": "vignette",
+			"params": {
+				"enabled": true,
+				"amount": 0.35,
+				"softness": 0.6
+			}
+		}
+	],
+	"layers": [
+		{
+			"type": "text",
+			"texture_path": "",
+			"position": {
+				"x": 0.5,
+				"y": 0.78
+			},
+			"scale": {
+				"x": 1.0,
+				"y": 1.0
+			},
+			"rotation": 0.0,
+			"opacity": 0.85,
+			"text": "MINIMAL",
+			"font_path": "",
+			"font_size": 72,
+			"color": "#ccccccff"
+		}
+	]
+}

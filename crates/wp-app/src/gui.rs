@@ -1,0 +1,3404 @@
+//! The igui editor application: preview, inspector, layer list and toolbar.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use igui_app::{App, AppConfig, AppLogic, EventContext, FrameContext, InitContext};
+use igui_backend_wgpu::FontConfig;
+use igui_components::{
+    Button, Checkbox, Column, Component, Divider, Flex, Menu, MenuItem, NodeRef, Overlays, Panel,
+    Row, ScrollView, ScrollViewState, Text, TextArea, TextInput,
+};
+use igui_core::{Color as IColor, Edges, EventResult, InputEvent, PointerButton, Rect, Size, Vec2};
+use igui_render::{Paint, PaintContext, TextAlign, TextureId};
+use igui_scene::{SceneChild, SceneTree};
+use igui_theme::{compact_theme, ControlSize, Mode, Theme, Tone};
+use igui_ui::{Align, Clipboard, Control, Justify, MouseFilter, SizeBasis, TextMeasurer};
+use igui_winit::{
+    ClipboardPlugin, GpuConfig, ImePlugin, KeyboardPlugin, PointerPlugin, SharedBackend,
+    SharedWindowState, TextMeasurePlugin, TitlebarMode, WgpuPlugin, WindowConfig, WinitPlugin,
+};
+use wp_core::shaders::{
+    background_def, background_shaders, global_def, global_shaders, layer_def, layer_shaders,
+    normalize_background_shader, normalize_global_shader, normalize_layer_shader, ParamKind,
+    NO_SHADER,
+};
+use wp_core::{Color as WColor, Effect, Layer, Project, Vec2 as WVec2};
+use wp_render::{geometry_for_layer, hit_test, Compositor};
+
+use crate::icons;
+use crate::widgets::{ColorPicker, ColorSwatch, Hsva, IconButton, Slider, SvgIcon};
+
+const PREVIEW_TEX: TextureId = TextureId::new(1);
+const INSPECTOR_W: f32 = 344.0;
+/// Low-resolution pass used while editing heavy shaders (nebula) and during
+/// playback so switching/first paint feels instant.
+const FAST_MAX_DIM: u32 = 900;
+/// Full-resolution preview pass (physical pixels of the preview area, capped).
+const FULL_MAX_DIM: u32 = 2200;
+/// Idle delay before refining the fast preview to full DPI resolution.
+const REFINE_DELAY_MS: u64 = 110;
+
+#[derive(Clone, Debug)]
+enum Request {
+    Preset(&'static str),
+    Open,
+    Save,
+    Export(bool), // true = PNG, false = JPG
+    SetWallpaper,
+    AddImage(bool), // true = logo
+    PickTexture(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LayerAction {
+    BringForward,
+    SendBackward,
+    BringToFront,
+    SendToBack,
+    Duplicate,
+    Delete,
+}
+
+#[derive(Clone, Debug)]
+enum DragMode {
+    Move {
+        last: [f32; 2],
+    },
+    Scale {
+        anchor_px: [f32; 2],
+        start_dist: f32,
+        start_scale: [f32; 2],
+    },
+    Rotate {
+        anchor_px: [f32; 2],
+        start_angle: f32,
+        start_rot: f32,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct DragState {
+    layer: usize,
+    mode: DragMode,
+}
+
+#[derive(Clone)]
+struct GuideState {
+    preset: String,
+    custom_w: i64,
+    custom_h: i64,
+    fit_canvas: bool,
+    align_to_guide: bool,
+}
+
+impl Default for GuideState {
+    fn default() -> Self {
+        Self {
+            preset: "display".into(),
+            custom_w: 2560,
+            custom_h: 1600,
+            fit_canvas: true,
+            align_to_guide: false,
+        }
+    }
+}
+
+/// Device Guide presets (preview-only reference frame, never changes the canvas).
+const GUIDE_PRESETS: &[(&str, &str, i64, i64)] = &[
+    ("16:9", "16:9 (1920×1080)", 1920, 1080),
+    ("16:10", "16:10 (1920×1200)", 1920, 1200),
+    ("21:9", "21:9 (2560×1080)", 2560, 1080),
+    ("4:3", "4:3 (2048×1536)", 2048, 1536),
+    ("2K", "2K QHD (2560×1440)", 2560, 1440),
+    ("4K", "4K UHD (3840×2160)", 3840, 2160),
+    ("5K", "5K (5120×2880)", 5120, 2880),
+    ("air13", "MacBook Air 13\" (2560×1664)", 2560, 1664),
+    ("mbp14", "MacBook Pro 14\" (3024×1964)", 3024, 1964),
+    ("mbp16", "MacBook Pro 16\" (3456×2234)", 3456, 2234),
+    ("ipad", "iPad Pro 12.9\" (2732×2048)", 2732, 2048),
+    ("iphone", "iPhone 15 Pro (2556×1179)", 2556, 1179),
+    ("custom", "Custom", 0, 0),
+];
+
+struct Shared {
+    project: Project,
+    selected: usize,
+    ui_dirty: bool,
+    render_dirty: bool,
+    status: String,
+    playing: bool,
+    preview_time: f32,
+    play_accum: f32,
+    pending: Option<Request>,
+    drag: Option<DragState>,
+    picker: Option<PickerState>,
+    picker_changed: bool,
+    guide: GuideState,
+    context_menu: Option<(usize, Vec2)>,
+    menu_action: Option<(LayerAction, usize)>,
+}
+
+impl Shared {
+    fn new(project: Project) -> Self {
+        Self {
+            project,
+            selected: 0,
+            ui_dirty: true,
+            render_dirty: true,
+            status: "Ready — drag layers in the preview, edit in the inspector.".into(),
+            playing: false,
+            preview_time: 0.0,
+            play_accum: 0.0,
+            pending: None,
+            drag: None,
+            picker: None,
+            picker_changed: false,
+            guide: GuideState::default(),
+            context_menu: None,
+            menu_action: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ColorTarget {
+    BgA(usize),
+    BgB(usize),
+    LayerColor(usize),
+    LayerParamColor(usize, String),
+    GlobalParam(String),
+}
+
+#[derive(Clone)]
+struct PickerState {
+    target: ColorTarget,
+    hsva: Hsva,
+}
+
+#[derive(Clone, Debug)]
+enum TextTarget {
+    LayerText(usize),
+    LayerFontPath(usize),
+    LayerTexturePath(usize),
+    LayerColor(usize),
+    BgColorA(usize),
+    BgColorB(usize),
+    LayerParamColor(usize, String),
+    GlobalParam(String),
+    GuideW,
+    GuideH,
+}
+
+struct TextBinding {
+    editor: Rc<RefCell<igui_ui::TextEdit>>,
+    last: String,
+    target: TextTarget,
+}
+
+struct BuiltUi {
+    scroll: ScrollViewState,
+    preview_slot: NodeRef,
+    status_slot: NodeRef,
+    bindings: Vec<TextBinding>,
+}
+
+pub struct StudioApp {
+    theme: &'static dyn Theme,
+    shared: Rc<RefCell<Shared>>,
+    tree: SceneTree,
+    built: Option<BuiltUi>,
+    compositor: Option<Compositor>,
+    preview_ready: bool,
+    status_shown: String,
+    dpr: f32,
+    preview_tex_size: (u32, u32),
+    refine_at: Option<Instant>,
+    last_preview_area: Rect,
+    overlays: Overlays,
+}
+
+impl StudioApp {
+    pub fn new(project: Project) -> Self {
+        let theme = compact_theme(Mode::Dark);
+        Self {
+            theme,
+            shared: Rc::new(RefCell::new(Shared::new(project))),
+            tree: SceneTree::new(),
+            built: None,
+            compositor: None,
+            preview_ready: false,
+            status_shown: String::new(),
+            dpr: 2.0,
+            preview_tex_size: (0, 0),
+            refine_at: None,
+            last_preview_area: Rect::ZERO,
+            overlays: Overlays::new(theme),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn canvas_dims(project: &Project) -> (f32, f32) {
+    (
+        project.canvas.width.max(1) as f32,
+        project.canvas.height.max(1) as f32,
+    )
+}
+
+fn preview_size_for(area: Option<Rect>, project: &Project, dpr: f32, max_dim: u32) -> (u32, u32) {
+    let (cw, ch) = canvas_dims(project);
+    // Ideal physical pixel size of the displayed preview image.
+    let (target_w, target_h) = match area {
+        Some(area) if area.size.width > 1.0 && area.size.height > 1.0 => {
+            let img = preview_image_rect(area, cw, ch);
+            (img.size.width * dpr, img.size.height * dpr)
+        }
+        _ => (max_dim as f32, max_dim as f32 * ch / cw),
+    };
+    let scale = (target_w / cw).min(target_h / ch);
+    let mut pw = (cw * scale).round().max(1.0);
+    let mut ph = (ch * scale).round().max(1.0);
+    let cur_max = pw.max(ph);
+    if cur_max > max_dim as f32 {
+        let k = max_dim as f32 / cur_max;
+        pw = (pw * k).round().max(1.0);
+        ph = (ph * k).round().max(1.0);
+    }
+    (pw as u32, ph as u32)
+}
+
+fn heavy_background(project: &Project) -> bool {
+    project
+        .background_layer()
+        .map(|b| normalize_background_shader(&b.shader_path) == "nebula")
+        .unwrap_or(false)
+}
+
+fn preview_image_rect(area: Rect, cw: f32, ch: f32) -> Rect {
+    let pad = 16.0;
+    let avail_w = (area.size.width - pad * 2.0).max(1.0);
+    let avail_h = (area.size.height - pad * 2.0).max(1.0);
+    let scale = (avail_w / cw).min(avail_h / ch);
+    let w = (cw * scale).max(1.0);
+    let h = (ch * scale).max(1.0);
+    let x = area.left() + (area.size.width - w) * 0.5;
+    let y = area.top() + (area.size.height - h) * 0.5;
+    Rect::from_min_size(Vec2::new(x, y), Size::new(w, h))
+}
+
+fn ic_from_wc(c: WColor) -> IColor {
+    let a = c.to_rgba8();
+    IColor::from_rgba8(a[0], a[1], a[2], a[3])
+}
+
+fn wc_from_ic(c: IColor) -> WColor {
+    WColor::new(c.r, c.g, c.b, c.a)
+}
+
+fn current_color(project: &Project, target: &ColorTarget) -> WColor {
+    match target {
+        ColorTarget::BgA(i) => project
+            .layers
+            .get(*i)
+            .map(|l| l.color_a)
+            .unwrap_or(WColor::white()),
+        ColorTarget::BgB(i) => project
+            .layers
+            .get(*i)
+            .map(|l| l.color_b)
+            .unwrap_or(WColor::white()),
+        ColorTarget::LayerColor(i) => project
+            .layers
+            .get(*i)
+            .map(|l| l.color)
+            .unwrap_or(WColor::white()),
+        ColorTarget::LayerParamColor(i, name) => project
+            .layers
+            .get(*i)
+            .map(|l| l.color_param(name, WColor::white()))
+            .unwrap_or(WColor::white()),
+        ColorTarget::GlobalParam(name) => match project.global_shader_params.get(name) {
+            Some(serde_json::Value::String(s)) => WColor::from_hex(s).unwrap_or(WColor::white()),
+            _ => WColor::white(),
+        },
+    }
+}
+
+fn apply_color_target(project: &mut Project, target: &ColorTarget, color: WColor) -> bool {
+    match target {
+        ColorTarget::BgA(i) => match project.layers.get_mut(*i) {
+            Some(l) if l.color_a != color => {
+                l.color_a = color;
+                true
+            }
+            _ => false,
+        },
+        ColorTarget::BgB(i) => match project.layers.get_mut(*i) {
+            Some(l) if l.color_b != color => {
+                l.color_b = color;
+                true
+            }
+            _ => false,
+        },
+        ColorTarget::LayerColor(i) => match project.layers.get_mut(*i) {
+            Some(l) if l.color != color => {
+                l.color = color;
+                true
+            }
+            _ => false,
+        },
+        ColorTarget::LayerParamColor(i, name) => match project.layers.get_mut(*i) {
+            Some(l) => {
+                let old = l.color_param(name, WColor::white());
+                if old != color {
+                    l.set_color_param(name, color);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        },
+        ColorTarget::GlobalParam(name) => {
+            let hex = color.to_hex();
+            let entry = project
+                .global_shader_params
+                .entry(name.clone())
+                .or_insert_with(|| serde_json::Value::String(String::new()));
+            if entry.as_str() != Some(hex.as_str()) {
+                *entry = serde_json::Value::String(hex);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn color_target_of_text(target: &TextTarget) -> Option<ColorTarget> {
+    match target {
+        TextTarget::LayerColor(i) => Some(ColorTarget::LayerColor(*i)),
+        TextTarget::BgColorA(i) => Some(ColorTarget::BgA(*i)),
+        TextTarget::BgColorB(i) => Some(ColorTarget::BgB(*i)),
+        TextTarget::LayerParamColor(i, name) => {
+            Some(ColorTarget::LayerParamColor(*i, name.clone()))
+        }
+        TextTarget::GlobalParam(name) => Some(ColorTarget::GlobalParam(name.clone())),
+        _ => None,
+    }
+}
+
+fn text_target_of_color(target: &ColorTarget) -> TextTarget {
+    match target {
+        ColorTarget::BgA(i) => TextTarget::BgColorA(*i),
+        ColorTarget::BgB(i) => TextTarget::BgColorB(*i),
+        ColorTarget::LayerColor(i) => TextTarget::LayerColor(*i),
+        ColorTarget::LayerParamColor(i, name) => TextTarget::LayerParamColor(*i, name.clone()),
+        ColorTarget::GlobalParam(name) => TextTarget::GlobalParam(name.clone()),
+    }
+}
+
+fn apply_text_target(shared: &mut Shared, target: &TextTarget, text: &str) -> bool {
+    if let Some(ct) = color_target_of_text(target) {
+        let Some(color) = WColor::from_hex(text) else {
+            return false;
+        };
+        let changed = apply_color_target(&mut shared.project, &ct, color);
+        if let Some(picker) = shared.picker.as_mut() {
+            if picker.target == ct {
+                picker.hsva = Hsva::from_color(ic_from_wc(color));
+            }
+        }
+        return changed;
+    }
+    match target {
+        TextTarget::LayerText(idx) => {
+            if let Some(layer) = shared.project.layers.get_mut(*idx) {
+                if layer.text != text {
+                    layer.text = text.to_string();
+                    return true;
+                }
+            }
+            false
+        }
+        TextTarget::LayerFontPath(idx) => {
+            if let Some(layer) = shared.project.layers.get_mut(*idx) {
+                if layer.font_path != text {
+                    layer.font_path = text.to_string();
+                    return true;
+                }
+            }
+            false
+        }
+        TextTarget::LayerTexturePath(idx) => {
+            if let Some(layer) = shared.project.layers.get_mut(*idx) {
+                if layer.texture_path != text {
+                    layer.texture_path = text.to_string();
+                    return true;
+                }
+            }
+            false
+        }
+        TextTarget::GuideW | TextTarget::GuideH => {
+            let Ok(v) = text.trim().parse::<i64>() else {
+                return false;
+            };
+            let v = v.clamp(16, 20000);
+            let g = &mut shared.guide;
+            let changed = match target {
+                TextTarget::GuideW => g.custom_w != v,
+                TextTarget::GuideH => g.custom_h != v,
+                _ => false,
+            };
+            if matches!(target, TextTarget::GuideW) {
+                g.custom_w = v;
+            } else {
+                g.custom_h = v;
+            }
+            let was_custom = g.preset == "custom";
+            g.preset = "custom".into();
+            changed || !was_custom
+        }
+        _ => false,
+    }
+}
+
+fn guide_cycle_ids() -> Vec<&'static str> {
+    let mut ids = vec!["off", "display"];
+    for (id, _, _, _) in GUIDE_PRESETS {
+        ids.push(*id);
+    }
+    ids
+}
+
+fn guide_device(guide: &GuideState) -> Option<(String, i64, i64)> {
+    match guide.preset.as_str() {
+        "off" => None,
+        "display" => wp_platform::main_display_size()
+            .map(|(w, h)| ("This Display".to_string(), w as i64, h as i64)),
+        "custom" => Some((
+            "Custom".to_string(),
+            guide.custom_w.max(1),
+            guide.custom_h.max(1),
+        )),
+        id => GUIDE_PRESETS
+            .iter()
+            .find(|(pid, _, _, _)| *pid == id)
+            .map(|(_, label, w, h)| {
+                let name = label.split(" (").next().unwrap_or(label).to_string();
+                (name, *w, *h)
+            }),
+    }
+}
+
+fn guide_label_short(guide: &GuideState) -> String {
+    match guide.preset.as_str() {
+        "off" => "Off".into(),
+        "display" => "This Display".into(),
+        "custom" => "Custom".into(),
+        id => GUIDE_PRESETS
+            .iter()
+            .find(|(pid, _, _, _)| *pid == id)
+            .map(|(_, label, _, _)| label.split(" (").next().unwrap_or(label).to_string())
+            .unwrap_or_else(|| "Off".into()),
+    }
+}
+
+/// Visible region of the device on the canvas, in normalized canvas coords.
+/// `fit_canvas` reproduces the wallpaper cover fit: the device aspect is
+/// contained in the canvas and centered, so the canvas is never cropped by the
+/// guide itself. Returns `(name, device_w, device_h, rect)`.
+fn guide_rect_norm(project: &Project, guide: &GuideState) -> Option<(String, i64, i64, Rect)> {
+    let (name, dw, dh) = guide_device(guide)?;
+    let (cw, ch) = canvas_dims(project);
+    let (w, h) = if guide.fit_canvas {
+        let s = (cw / dw as f32).min(ch / dh as f32);
+        (dw as f32 * s, dh as f32 * s)
+    } else {
+        (dw as f32, dh as f32)
+    };
+    let x = (cw - w) * 0.5;
+    let y = (ch - h) * 0.5;
+    Some((
+        name,
+        dw,
+        dh,
+        Rect::from_min_size(Vec2::new(x / cw, y / ch), Size::new(w / cw, h / ch)),
+    ))
+}
+
+fn shift_guide(shared: &Rc<RefCell<Shared>>, dir: i32) {
+    let mut s = shared.borrow_mut();
+    let ids = guide_cycle_ids();
+    let cur = ids.iter().position(|id| *id == s.guide.preset).unwrap_or(1) as i32;
+    let n = ids.len() as i32;
+    let next_id = ids[(((cur + dir) % n + n) % n) as usize];
+    if next_id == "custom" {
+        if let Some((_, w, h)) = guide_device(&s.guide) {
+            s.guide.custom_w = w;
+            s.guide.custom_h = h;
+        }
+    }
+    s.guide.preset = next_id.to_string();
+    s.ui_dirty = true;
+}
+
+fn dashed_line(paint: &mut PaintContext, a: Vec2, b: Vec2, color: IColor, width: f32) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 0.1 {
+        return;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let mut t = 0.0;
+    while t < len {
+        let t2 = (t + 6.0).min(len);
+        paint.draw_line(
+            Vec2::new(a.x + ux * t, a.y + uy * t),
+            Vec2::new(a.x + ux * t2, a.y + uy * t2),
+            width,
+            color,
+        );
+        t += 10.0;
+    }
+}
+
+fn field_row(
+    theme: &'static dyn Theme,
+    label: &str,
+    value: &str,
+    bindings: &mut Vec<TextBinding>,
+    target: TextTarget,
+) -> Row {
+    let input = TextInput::new(theme)
+        .value(value)
+        .min_width(150.0)
+        .size(ControlSize::Mini)
+        .grow(1.0);
+    let editor = input.shared();
+    bindings.push(TextBinding {
+        editor,
+        last: value.to_string(),
+        target,
+    });
+    Row::new()
+        .gap(6.0)
+        .align(Align::Center)
+        .min_size(0.0, 26.0)
+        .grow(1.0)
+        .child(
+            Text::small(label, theme)
+                .tone(Tone::Muted)
+                .min_size(72.0, 0.0),
+        )
+        .child(input)
+}
+
+fn color_row(
+    theme: &'static dyn Theme,
+    shared: &Rc<RefCell<Shared>>,
+    label: &str,
+    target: ColorTarget,
+    bindings: &mut Vec<TextBinding>,
+) -> Column {
+    let (current_hex, picker_open) = {
+        let s = shared.borrow();
+        let hex = current_color(&s.project, &target).to_hex();
+        let open = s
+            .picker
+            .as_ref()
+            .map(|p| p.target == target)
+            .unwrap_or(false);
+        (hex, open)
+    };
+    let input = TextInput::new(theme)
+        .value(&current_hex)
+        .min_width(150.0)
+        .size(ControlSize::Mini)
+        .grow(1.0);
+    let editor = input.shared();
+    bindings.push(TextBinding {
+        editor,
+        last: current_hex.clone(),
+        target: text_target_of_color(&target),
+    });
+
+    // Clicking the swatch opens/closes the inline picker for this target.
+    let sh_click = shared.clone();
+    let target_click = target.clone();
+    let sh_get = shared.clone();
+    let target_get = target.clone();
+    let swatch = ColorSwatch::new(
+        theme,
+        move || {
+            let color = current_color(&sh_get.borrow().project, &target_get);
+            ic_from_wc(color)
+        },
+        picker_open,
+    )
+    .on_click(move |_, _| {
+        let mut s = sh_click.borrow_mut();
+        if s.picker
+            .as_ref()
+            .map(|p| p.target == target_click)
+            .unwrap_or(false)
+        {
+            s.picker = None;
+        } else {
+            let color = current_color(&s.project, &target_click);
+            s.picker = Some(PickerState {
+                target: target_click.clone(),
+                hsva: Hsva::from_color(ic_from_wc(color)),
+            });
+        }
+        s.ui_dirty = true;
+    });
+
+    let row = Row::new()
+        .gap(6.0)
+        .align(Align::Center)
+        .min_size(0.0, 26.0)
+        .grow(1.0)
+        .child(
+            Text::small(label, theme)
+                .tone(Tone::Muted)
+                .min_size(72.0, 0.0),
+        )
+        .child(input)
+        .child(swatch);
+
+    let mut col = Column::new().gap(4.0).grow(1.0).child(row);
+    if picker_open {
+        let sh_get = shared.clone();
+        let target_set = target.clone();
+        let sh_set = shared.clone();
+        let picker = ColorPicker::new(
+            theme,
+            move || {
+                sh_get
+                    .borrow()
+                    .picker
+                    .as_ref()
+                    .map(|p| p.hsva)
+                    .unwrap_or_default()
+            },
+            move |hsva| {
+                let mut s = sh_set.borrow_mut();
+                if let Some(p) = s.picker.as_mut() {
+                    p.hsva = hsva;
+                }
+                let color = wc_from_ic(hsva.to_color());
+                apply_color_target(&mut s.project, &target_set, color);
+                s.picker_changed = true;
+                s.render_dirty = true;
+            },
+        );
+        col = col.child(picker);
+    }
+    col
+}
+
+fn multi_line_row(
+    theme: &'static dyn Theme,
+    label: &str,
+    value: &str,
+    rows: usize,
+    bindings: &mut Vec<TextBinding>,
+    target: TextTarget,
+) -> Column {
+    let area = TextArea::new(theme)
+        .value(value)
+        .rows(rows)
+        .min_width(220.0)
+        .size(ControlSize::Mini)
+        .grow(1.0);
+    let editor = area.shared();
+    bindings.push(TextBinding {
+        editor,
+        last: value.to_string(),
+        target,
+    });
+    Column::new()
+        .gap(4.0)
+        .grow(1.0)
+        .child(Text::small(label, theme).tone(Tone::Muted))
+        .child(area)
+}
+
+fn cycle_row(
+    theme: &'static dyn Theme,
+    label: &str,
+    value: &str,
+    on_prev: impl FnMut(&mut SceneTree, igui_core::NodeId) + 'static,
+    on_next: impl FnMut(&mut SceneTree, igui_core::NodeId) + 'static,
+) -> Row {
+    Row::new()
+        .gap(4.0)
+        .align(Align::Center)
+        .min_size(0.0, 26.0)
+        .grow(1.0)
+        .child(
+            Text::small(label, theme)
+                .tone(Tone::Muted)
+                .min_size(72.0, 0.0),
+        )
+        .child(
+            IconButton::new(theme, icons::CHEVRON_LEFT, None)
+                .icon_size(13.0)
+                .height(22.0)
+                .on_click(on_prev),
+        )
+        .child(Text::small(value, theme).min_size(126.0, 0.0).max_lines(1))
+        .child(
+            IconButton::new(theme, icons::CHEVRON_RIGHT, None)
+                .icon_size(13.0)
+                .height(22.0)
+                .on_click(on_next),
+        )
+}
+
+fn slider_row(
+    theme: &'static dyn Theme,
+    label: &str,
+    min: f32,
+    max: f32,
+    step: f32,
+    decimals: usize,
+    get: impl Fn() -> f32 + 'static,
+    set: impl Fn(f32) + 'static,
+) -> Slider {
+    Slider::new(theme, label, min, max, step, decimals, get, set)
+}
+
+fn section_header(theme: &'static dyn Theme, icon: &str, text: &str) -> Row {
+    Row::new()
+        .gap(5.0)
+        .align(Align::Center)
+        .padding(Edges::new(0.0, 5.0, 0.0, 1.0))
+        .child(
+            SvgIcon::new(theme, icon)
+                .size(12.0)
+                .color(theme.palette().accent),
+        )
+        .child(
+            Text::caption(text, theme)
+                .bold()
+                .color(theme.palette().foreground),
+        )
+}
+
+fn group_divider(theme: &'static dyn Theme) -> Divider {
+    Divider::horizontal(theme)
+}
+
+/// Persistent location for the desktop wallpaper render (replacing the old
+/// temp-dir file, which the wallpaper agent may refuse to keep).
+fn wallpaper_output_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let dir = std::path::PathBuf::from(home)
+        .join("Pictures")
+        .join("Wallpaper Studio");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return std::env::temp_dir().join("wallpaper-studio-desktop.png");
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    dir.join(format!("wallpaper-studio-{ts}.png"))
+}
+
+/// Keeps only the newest few wallpaper renders in the output folder.
+fn cleanup_old_wallpapers(current: &std::path::Path) {
+    let Some(dir) = current.parent() else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("wallpaper-studio-") && n.ends_with(".png"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    if files.len() > 3 {
+        for old in &files[..files.len() - 3] {
+            if old != current {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+}
+
+fn effect_get(project: &Project, kind: &str, key: &str, default_if_missing: f32) -> f32 {
+    match project.effects.iter().find(|e| e.kind == kind) {
+        Some(e) if e.enabled() => e.f32_param(key, default_if_missing),
+        _ => {
+            if key == "amount" {
+                0.0
+            } else {
+                default_if_missing
+            }
+        }
+    }
+}
+
+fn effect_set(project: &mut Project, kind: &str, key: &str, value: f32) {
+    if let Some(existing) = project.effects.iter_mut().find(|e| e.kind == kind) {
+        existing.set_enabled(true);
+        existing.set_f32(key, value);
+        return;
+    }
+    let mut effect = Effect {
+        kind: kind.to_string(),
+        params: Default::default(),
+    };
+    effect.set_enabled(true);
+    effect.set_f32(key, value);
+    match kind {
+        "noise" => {
+            if key != "amount" {
+                effect.set_f32("amount", 0.5);
+            }
+            if key != "scale" {
+                effect.set_f32("scale", 8.0);
+            }
+        }
+        "grain" => {
+            if key != "amount" {
+                effect.set_f32("amount", 0.3);
+            }
+            if key != "scale" {
+                effect.set_f32("scale", 4.0);
+            }
+        }
+        "vignette" => {
+            if key != "amount" {
+                effect.set_f32("amount", 0.5);
+            }
+            if key != "softness" {
+                effect.set_f32("softness", 0.5);
+            }
+        }
+        _ => {}
+    }
+    project.effects.push(effect);
+}
+
+fn file_name(path: &str) -> String {
+    let p = path.trim();
+    if p.is_empty() {
+        return "(none)".into();
+    }
+    p.rsplit(['/', '\\']).next().unwrap_or(p).to_string()
+}
+
+fn grid3x3(
+    theme: &'static dyn Theme,
+    shared: &Rc<RefCell<Shared>>,
+    selected: usize,
+    anchor_mode: bool,
+) -> Column {
+    let labels = [["↖", "↑", "↗"], ["←", "•", "→"], ["↙", "↓", "↘"]];
+    let mut col = Column::new().gap(2.0).grow(1.0);
+    for (row_i, row_labels) in labels.iter().enumerate() {
+        let mut row = Row::new().gap(2.0);
+        for (col_i, label) in row_labels.iter().enumerate() {
+            let sh = shared.clone();
+            let cx = col_i as f32 * 0.5;
+            let cy = row_i as f32 * 0.5;
+            row = row.child(
+                Button::ghost(*label, theme)
+                    .mini()
+                    .min_size(32.0, 20.0)
+                    .on_click(move |_, _| {
+                        let mut s = sh.borrow_mut();
+                        let guide_rect = if !anchor_mode && s.guide.align_to_guide {
+                            guide_rect_norm(&s.project, &s.guide).map(|(_, _, _, r)| r)
+                        } else {
+                            None
+                        };
+                        let (px, py) = match guide_rect {
+                            Some(r) => (
+                                r.origin.x + cx * r.size.width,
+                                r.origin.y + cy * r.size.height,
+                            ),
+                            None => (cx, cy),
+                        };
+                        if let Some(l) = s.project.layers.get_mut(selected) {
+                            if anchor_mode {
+                                l.anchor = WVec2::new(cx, cy);
+                            } else {
+                                l.position = WVec2::new(px, py);
+                                l.fit_mode = "custom".into();
+                            }
+                        }
+                        s.ui_dirty = true;
+                        s.render_dirty = true;
+                    }),
+            );
+        }
+        col = col.child(row);
+    }
+    col
+}
+
+// ---------------------------------------------------------------------------
+// UI construction
+// ---------------------------------------------------------------------------
+
+fn build_ui(
+    theme: &'static dyn Theme,
+    shared: &Rc<RefCell<Shared>>,
+    scroll_state: ScrollViewState,
+) -> (SceneTree, BuiltUi) {
+    let mut bindings: Vec<TextBinding> = Vec::new();
+    let preview_slot = NodeRef::new();
+    let status_slot = NodeRef::new();
+    let (project, selected, status_text) = {
+        let s = shared.borrow();
+        let sel = s.selected.min(s.project.layers.len().saturating_sub(1));
+        (s.project.clone(), sel, s.status.clone())
+    };
+
+    // ---- header ----
+    let mut header_buttons: Vec<IconButton> = Vec::new();
+    for (label, icon, preset) in [
+        ("Demo", icons::SPARKLES, "showcase"),
+        ("Dark", icons::MOON, "minimal_dark"),
+        ("Light", icons::SUN, "minimal_light"),
+    ] {
+        let sh = shared.clone();
+        header_buttons.push(
+            IconButton::new(theme, icon, Some(label)).on_click(move |_, _| {
+                sh.borrow_mut().pending = Some(Request::Preset(preset));
+            }),
+        );
+    }
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(theme, icons::FOLDER, Some("Open")).on_click(move |_, _| {
+            sh.borrow_mut().pending = Some(Request::Open);
+        }),
+    );
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(theme, icons::SAVE, Some("Save")).on_click(move |_, _| {
+            sh.borrow_mut().pending = Some(Request::Save);
+        }),
+    );
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(theme, icons::DOWNLOAD, Some("PNG"))
+            .primary()
+            .on_click(move |_, _| {
+                sh.borrow_mut().pending = Some(Request::Export(true));
+            }),
+    );
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(theme, icons::FILE_IMAGE, Some("JPG")).on_click(move |_, _| {
+            sh.borrow_mut().pending = Some(Request::Export(false));
+        }),
+    );
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(theme, icons::MONITOR, Some("Wallpaper")).on_click(move |_, _| {
+            sh.borrow_mut().pending = Some(Request::SetWallpaper);
+        }),
+    );
+    let playing = shared.borrow().playing;
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(
+            theme,
+            if playing { icons::PAUSE } else { icons::PLAY },
+            Some(if playing { "Pause" } else { "Play" }),
+        )
+        .on_click(move |_, _| {
+            let mut s = sh.borrow_mut();
+            if s.playing {
+                s.playing = false;
+                let t = s.preview_time.rem_euclid(10.0);
+                if let Some(bg) = s.project.background_layer_mut() {
+                    bg.set_f32_param("time", t);
+                }
+            } else {
+                let t = s
+                    .project
+                    .background_layer()
+                    .map(|b| {
+                        let def = background_def(normalize_background_shader(&b.shader_path));
+                        wp_core::shaders::layer_param_f32(b, def, "time")
+                    })
+                    .unwrap_or(0.0);
+                s.preview_time = t;
+                s.playing = true;
+            }
+            s.ui_dirty = true;
+            s.render_dirty = true;
+        }),
+    );
+
+    let header = Row::new()
+        .justify(Justify::SpaceBetween)
+        .align(Align::Center)
+        .gap(4.0)
+        .padding(Edges::new(10.0, 5.0, 10.0, 5.0))
+        .background(theme.palette().surface_raised)
+        .child(
+            Row::new()
+                .gap(6.0)
+                .align(Align::Center)
+                .child(
+                    SvgIcon::new(theme, icons::LOGO)
+                        .size(16.0)
+                        .color(theme.palette().accent),
+                )
+                .child(Text::subheading("Wallpaper Studio", theme)),
+        )
+        .child(
+            Row::new()
+                .gap(4.0)
+                .align(Align::Center)
+                .children(header_buttons),
+        );
+
+    // ---- preview panel ----
+    let preview_panel = Panel::new()
+        .color(IColor::from_rgba8(0x0c, 0x0e, 0x12, 0xff))
+        .border(None)
+        .grow(1.0)
+        .clip(true)
+        .mouse_filter(MouseFilter::Ignore)
+        .ref_(&preview_slot);
+
+    // ---- inspector ----
+    let inspector_content = build_inspector(theme, shared, selected, &project, &mut bindings);
+    let scroll = ScrollView::with_state(theme, scroll_state)
+        .child(inspector_content)
+        .grow(1.0);
+    let scroll_handle = scroll.state();
+    let inspector = Flex::column()
+        .gap(0.0)
+        .padding(Edges::ZERO)
+        .basis(SizeBasis::Px(INSPECTOR_W))
+        .shrink(0.0)
+        .grow(0.0)
+        .background(theme.palette().surface)
+        .child(scroll);
+
+    let main = Flex::row()
+        .gap(0.0)
+        .padding(Edges::ZERO)
+        .grow(1.0)
+        .mouse_filter(MouseFilter::Ignore)
+        .child(preview_panel)
+        .child(inspector);
+
+    // ---- status bar ----
+    let canvas_label = format!("{} × {}", project.canvas.width, project.canvas.height);
+    let status_bar = Row::new()
+        .justify(Justify::SpaceBetween)
+        .align(Align::Center)
+        .gap(8.0)
+        .padding(Edges::new(10.0, 3.0, 10.0, 3.0))
+        .background(theme.palette().surface_raised)
+        .child(
+            Text::caption(status_text, theme)
+                .tone(Tone::Muted)
+                .max_lines(1)
+                .ref_(&status_slot),
+        )
+        .child(
+            Text::caption(format!("Canvas {canvas_label}"), theme)
+                .tone(Tone::Subtle)
+                .max_lines(1),
+        );
+
+    let inner = Column::new()
+        .gap(0.0)
+        .padding(Edges::ZERO)
+        .mouse_filter(MouseFilter::Ignore)
+        .child(header)
+        .child(main)
+        .child(status_bar);
+    // The UI root's own container is ignored by `igui_ui::layout`; wrap the
+    // flex column in a plain panel so the column is arranged as its child.
+    let root = Panel::new()
+        .color(theme.palette().background)
+        .border(None)
+        .mouse_filter(MouseFilter::Ignore)
+        .child(inner);
+
+    let tree = root.into_tree();
+    (
+        tree,
+        BuiltUi {
+            scroll: scroll_handle,
+            preview_slot,
+            status_slot,
+            bindings,
+        },
+    )
+}
+
+fn build_inspector(
+    theme: &'static dyn Theme,
+    shared: &Rc<RefCell<Shared>>,
+    selected: usize,
+    project: &Project,
+    bindings: &mut Vec<TextBinding>,
+) -> Column {
+    let mut col = Column::new().gap(5.0).padding(Edges::all(8.0)).grow(1.0);
+
+    // ---- Canvas ----
+    col = col.child(section_header(theme, icons::MONITOR, "CANVAS"));
+    {
+        let cur = format!("{} × {}", project.canvas.width, project.canvas.height);
+        let sh_prev = shared.clone();
+        let sh_next = shared.clone();
+        let (w0, h0) = (project.canvas.width, project.canvas.height);
+        col = col.child(cycle_row(
+            theme,
+            "Resolution",
+            &cur,
+            move |_, _| shift_canvas(&sh_prev, w0, h0, -1),
+            move |_, _| shift_canvas(&sh_next, w0, h0, 1),
+        ));
+        let sh = shared.clone();
+        col = col.child(
+            Row::new().gap(6.0).child(
+                Button::ghost("Canvas → Display (HD)", theme)
+                    .mini()
+                    .on_click(move |_, _| {
+                        if let Some((w, h)) = wp_platform::main_display_size() {
+                            let mut s = sh.borrow_mut();
+                            s.project.canvas.width = w as i64;
+                            s.project.canvas.height = h as i64;
+                            s.ui_dirty = true;
+                            s.render_dirty = true;
+                            s.status = format!("Canvas set to display size {w} × {h}");
+                        }
+                    }),
+            ),
+        );
+    }
+
+    // ---- Device Guide (preview reference frame; keeps the canvas as-is) ----
+    col = col.child(group_divider(theme));
+    col = col.child(section_header(theme, icons::FRAME, "DEVICE GUIDE"));
+    {
+        let guide = shared.borrow().guide.clone();
+        let label = guide_label_short(&guide);
+        let sh_prev = shared.clone();
+        let sh_next = shared.clone();
+        col = col.child(cycle_row(
+            theme,
+            "Device",
+            &label,
+            move |_, _| shift_guide(&sh_prev, -1),
+            move |_, _| shift_guide(&sh_next, 1),
+        ));
+        let (dw, dh) = match guide_device(&guide) {
+            Some((_, w, h)) => (w, h),
+            None => (guide.custom_w, guide.custom_h),
+        };
+        col = col.child(field_row(
+            theme,
+            "Size W",
+            &dw.to_string(),
+            bindings,
+            TextTarget::GuideW,
+        ));
+        col = col.child(field_row(
+            theme,
+            "Size H",
+            &dh.to_string(),
+            bindings,
+            TextTarget::GuideH,
+        ));
+        let sh_fit = shared.clone();
+        let sh_align = shared.clone();
+        col = col.child(
+            Flex::row()
+                .gap(10.0)
+                .padding(Edges::ZERO)
+                .align(Align::Center)
+                .wrap(true)
+                .child(
+                    Checkbox::new("Fit canvas", theme)
+                        .checked(guide.fit_canvas)
+                        .on_change(move |v| {
+                            let mut s = sh_fit.borrow_mut();
+                            s.guide.fit_canvas = v;
+                            s.ui_dirty = true;
+                        }),
+                )
+                .child(
+                    Checkbox::new("Align to guide", theme)
+                        .checked(guide.align_to_guide)
+                        .on_change(move |v| {
+                            let mut s = sh_align.borrow_mut();
+                            s.guide.align_to_guide = v;
+                            s.ui_dirty = true;
+                        }),
+                ),
+        );
+        if let Some((_, _, _, r)) = guide_rect_norm(project, &guide) {
+            let (cw, ch) = canvas_dims(project);
+            let vw = (r.size.width * cw).round() as i64;
+            let vh = (r.size.height * ch).round() as i64;
+            col = col.child(
+                Text::caption(
+                    format!("Visible on device: {vw} × {vh} px (canvas kept)"),
+                    theme,
+                )
+                .tone(Tone::Muted),
+            );
+        }
+    }
+
+    // ---- Layers ----
+    col = col.child(group_divider(theme));
+    col = col.child(section_header(theme, icons::LAYERS, "LAYERS"));
+    {
+        let mut add_buttons: Vec<IconButton> = Vec::new();
+        let sh = shared.clone();
+        add_buttons.push(IconButton::new(theme, icons::LAYERS, Some("BG")).on_click(
+            move |_, _| {
+                let mut s = sh.borrow_mut();
+                if s.project.background_index().is_none() {
+                    s.project.layers.insert(0, Layer::background());
+                }
+                s.selected = 0;
+                s.picker = None;
+                s.ui_dirty = true;
+                s.render_dirty = true;
+            },
+        ));
+        let sh = shared.clone();
+        add_buttons.push(IconButton::new(theme, icons::TYPE, Some("Text")).on_click(
+            move |_, _| {
+                let mut s = sh.borrow_mut();
+                s.project.add_layer(Layer::text_layer("Text"));
+                s.selected = s.project.layers.len() - 1;
+                s.picker = None;
+                s.ui_dirty = true;
+                s.render_dirty = true;
+            },
+        ));
+        let sh = shared.clone();
+        add_buttons.push(IconButton::new(theme, icons::LOGO, Some("Logo")).on_click(
+            move |_, _| {
+                sh.borrow_mut().pending = Some(Request::AddImage(true));
+            },
+        ));
+        let sh = shared.clone();
+        add_buttons.push(
+            IconButton::new(theme, icons::IMAGE, Some("Image")).on_click(move |_, _| {
+                sh.borrow_mut().pending = Some(Request::AddImage(false));
+            }),
+        );
+        col = col.child(
+            Flex::row()
+                .gap(2.0)
+                .padding(Edges::ZERO)
+                .wrap(true)
+                .children(add_buttons),
+        );
+    }
+
+    let mut list_col = Column::new().gap(2.0).grow(1.0);
+    for (i, layer) in project.layers.iter().enumerate() {
+        let label = match layer.kind.as_str() {
+            "background" => {
+                let id = normalize_background_shader(&layer.shader_path);
+                format!("BG · {}", background_def(id).label)
+            }
+            "text" => {
+                let t = layer.text.lines().next().unwrap_or("").trim();
+                let short: String = t.chars().take(18).collect();
+                format!(
+                    "Text · {}",
+                    if short.is_empty() { "(empty)" } else { &short }
+                )
+            }
+            "logo" => format!("Logo · {}", file_name(&layer.texture_path)),
+            _ => format!("Image · {}", file_name(&layer.texture_path)),
+        };
+        let type_icon = match layer.kind.as_str() {
+            "background" => icons::LAYERS,
+            "text" => icons::TYPE,
+            "logo" => icons::LOGO,
+            _ => icons::IMAGE,
+        };
+        let sh_click = shared.clone();
+        let sh_bg = shared.clone();
+        let row = Flex::row()
+            .gap(5.0)
+            .align(Align::Center)
+            .padding(Edges::new(6.0, 3.0, 6.0, 3.0))
+            .min_size(0.0, 22.0)
+            .grow(1.0)
+            .on_click(move |_, _| {
+                let mut s = sh_click.borrow_mut();
+                if s.selected != i {
+                    s.selected = i;
+                    s.picker = None;
+                    s.ui_dirty = true;
+                }
+            })
+            .dynamic_background(move |_| {
+                if sh_bg.borrow().selected == i {
+                    igui_ui::SurfaceStyle::new(theme.palette().selection).radius(4.0)
+                } else {
+                    igui_ui::SurfaceStyle::new(IColor::TRANSPARENT)
+                }
+            })
+            .on_secondary_click({
+                let sh_sec = shared.clone();
+                move |_, _, pos| {
+                    let mut s = sh_sec.borrow_mut();
+                    if s.selected != i {
+                        s.selected = i;
+                        s.ui_dirty = true;
+                    }
+                    s.context_menu = Some((i, pos));
+                }
+            })
+            .child(SvgIcon::new(theme, type_icon).size(12.0).tone(Tone::Muted))
+            .child(Text::small(label, theme).max_lines(1).ellipsis(true));
+        list_col = list_col.child(row);
+    }
+    col = col.child(list_col);
+
+    let Some(layer) = project.layers.get(selected).cloned() else {
+        return col;
+    };
+    let is_bg = layer.is_background();
+    let kind = layer.kind.clone();
+
+    let (layer_icon, layer_title) = if is_bg {
+        (icons::SPARKLES, "BACKGROUND".to_string())
+    } else {
+        let icon = match kind.as_str() {
+            "text" => icons::TYPE,
+            "logo" => icons::LOGO,
+            _ => icons::IMAGE,
+        };
+        (icon, format!("LAYER · {}", kind.to_uppercase()))
+    };
+    col = col.child(group_divider(theme));
+    col = col.child(section_header(theme, layer_icon, &layer_title));
+
+    if is_bg {
+        let bg_id = normalize_background_shader(&layer.shader_path);
+        let def = background_def(bg_id);
+        let sh_prev = shared.clone();
+        let sh_next = shared.clone();
+        col = col.child(cycle_row(
+            theme,
+            "Shader",
+            def.label,
+            move |_, _| shift_bg_shader(&sh_prev, -1),
+            move |_, _| shift_bg_shader(&sh_next, 1),
+        ));
+
+        let bg_types = ["solid", "linear_gradient", "radial_gradient"];
+        let cur_idx = bg_types
+            .iter()
+            .position(|t| *t == layer.bg_type)
+            .unwrap_or(1);
+        let sh_prev = shared.clone();
+        let sh_next = shared.clone();
+        col = col.child(cycle_row(
+            theme,
+            "Type",
+            bg_types[cur_idx],
+            move |_, _| shift_bg_type(&sh_prev, -1),
+            move |_, _| shift_bg_type(&sh_next, 1),
+        ));
+        col = col.child(color_row(
+            theme,
+            shared,
+            "Color A",
+            ColorTarget::BgA(selected),
+            bindings,
+        ));
+        col = col.child(color_row(
+            theme,
+            shared,
+            "Color B",
+            ColorTarget::BgB(selected),
+            bindings,
+        ));
+        {
+            let sh_get = shared.clone();
+            let sh_set = shared.clone();
+            col = col.child(slider_row(
+                theme,
+                "Angle (deg)",
+                0.0,
+                360.0,
+                1.0,
+                0,
+                move || {
+                    sh_get
+                        .borrow()
+                        .project
+                        .layers
+                        .get(selected)
+                        .map(|l| l.angle.to_degrees())
+                        .unwrap_or(0.0)
+                },
+                move |v| {
+                    let mut s = sh_set.borrow_mut();
+                    if let Some(l) = s.project.layers.get_mut(selected) {
+                        l.angle = v.to_radians();
+                    }
+                    s.render_dirty = true;
+                },
+            ));
+        }
+        for p in def.params {
+            let pname = p.name.to_string();
+            match p.kind {
+                ParamKind::Float => {
+                    let sh_get = shared.clone();
+                    let sh_set = shared.clone();
+                    let get_name = pname.clone();
+                    let set_name = pname.clone();
+                    col = col.child(slider_row(
+                        theme,
+                        p.label,
+                        p.min,
+                        p.max,
+                        p.step,
+                        if p.step < 0.1 { 2 } else { 1 },
+                        move || {
+                            sh_get
+                                .borrow()
+                                .project
+                                .layers
+                                .get(selected)
+                                .map(|l| wp_core::shaders::layer_param_f32(l, def, &get_name))
+                                .unwrap_or(p.default)
+                        },
+                        move |v| {
+                            let mut s = sh_set.borrow_mut();
+                            if let Some(l) = s.project.layers.get_mut(selected) {
+                                l.set_f32_param(&set_name, v);
+                            }
+                            s.render_dirty = true;
+                        },
+                    ));
+                }
+                ParamKind::Color => {
+                    col = col.child(color_row(
+                        theme,
+                        shared,
+                        p.label,
+                        ColorTarget::LayerParamColor(selected, pname),
+                        bindings,
+                    ));
+                }
+            }
+        }
+        let sh_get = shared.clone();
+        let sh_set = shared.clone();
+        col = col.child(slider_row(
+            theme,
+            "Opacity",
+            0.0,
+            1.0,
+            0.01,
+            2,
+            move || {
+                sh_get
+                    .borrow()
+                    .project
+                    .layers
+                    .get(selected)
+                    .map(|l| l.opacity)
+                    .unwrap_or(1.0)
+            },
+            move |v| {
+                let mut s = sh_set.borrow_mut();
+                if let Some(l) = s.project.layers.get_mut(selected) {
+                    l.opacity = v;
+                }
+                s.render_dirty = true;
+            },
+        ));
+    } else {
+        let is_text = kind == "text";
+        let is_image = kind == "image" || kind == "logo";
+        if is_text {
+            col = col.child(multi_line_row(
+                theme,
+                "Text",
+                &layer.text,
+                2,
+                bindings,
+                TextTarget::LayerText(selected),
+            ));
+            let sh_get = shared.clone();
+            let sh_set = shared.clone();
+            col = col.child(slider_row(
+                theme,
+                "Font Size",
+                8.0,
+                600.0,
+                1.0,
+                0,
+                move || {
+                    sh_get
+                        .borrow()
+                        .project
+                        .layers
+                        .get(selected)
+                        .map(|l| l.font_size as f32)
+                        .unwrap_or(64.0)
+                },
+                move |v| {
+                    let mut s = sh_set.borrow_mut();
+                    if let Some(l) = s.project.layers.get_mut(selected) {
+                        l.font_size = v.round() as i64;
+                    }
+                    s.render_dirty = true;
+                },
+            ));
+            col = col.child(color_row(
+                theme,
+                shared,
+                "Color",
+                ColorTarget::LayerColor(selected),
+                bindings,
+            ));
+            let aligns = ["left", "center", "right"];
+            let cur = aligns.iter().position(|a| *a == layer.h_align).unwrap_or(0);
+            let sh_prev = shared.clone();
+            let sh_next = shared.clone();
+            col = col.child(cycle_row(
+                theme,
+                "H Align",
+                aligns[cur],
+                move |_, _| shift_halign(&sh_prev, -1),
+                move |_, _| shift_halign(&sh_next, 1),
+            ));
+            col = col.child(field_row(
+                theme,
+                "Font Path",
+                &layer.font_path,
+                bindings,
+                TextTarget::LayerFontPath(selected),
+            ));
+            let sh = shared.clone();
+            col = col.child(
+                Row::new().gap(6.0).align(Align::Center).child(
+                    Checkbox::new("Baseline mode", theme)
+                        .checked(layer.baseline)
+                        .on_change(move |v| {
+                            let mut s = sh.borrow_mut();
+                            if let Some(l) = s.project.layers.get_mut(selected) {
+                                l.baseline = v;
+                            }
+                            s.render_dirty = true;
+                        }),
+                ),
+            );
+        }
+        if is_image {
+            col = col.child(field_row(
+                theme,
+                "Texture",
+                &layer.texture_path,
+                bindings,
+                TextTarget::LayerTexturePath(selected),
+            ));
+            let sh = shared.clone();
+            col =
+                col.child(
+                    Row::new().gap(6.0).child(
+                        Button::ghost("Choose File…", theme)
+                            .mini()
+                            .on_click(move |_, _| {
+                                sh.borrow_mut().pending = Some(Request::PickTexture(selected));
+                            }),
+                    ),
+                );
+        }
+
+        let fit_modes = ["custom", "fit", "fill", "stretch", "center", "keep_aspect"];
+        let cur = fit_modes
+            .iter()
+            .position(|f| *f == layer.fit_mode)
+            .unwrap_or(0);
+        let sh_prev = shared.clone();
+        let sh_next = shared.clone();
+        col = col.child(cycle_row(
+            theme,
+            "Fit Mode",
+            fit_modes[cur],
+            move |_, _| shift_fit_mode(&sh_prev, selected, -1),
+            move |_, _| shift_fit_mode(&sh_next, selected, 1),
+        ));
+
+        for (label, key, min, max, step, decimals) in [
+            ("Position X", "px", 0.0, 1.0, 0.005, 3),
+            ("Position Y", "py", 0.0, 1.0, 0.005, 3),
+            ("Scale X", "sx", 0.05, 4.0, 0.01, 2),
+            ("Scale Y", "sy", 0.05, 4.0, 0.01, 2),
+        ] {
+            let sh_get = shared.clone();
+            let sh_set = shared.clone();
+            col = col.child(slider_row(
+                theme,
+                label,
+                min,
+                max,
+                step,
+                decimals,
+                move || {
+                    sh_get
+                        .borrow()
+                        .project
+                        .layers
+                        .get(selected)
+                        .map(|l| match key {
+                            "px" => l.position.x,
+                            "py" => l.position.y,
+                            "sx" => l.scale.x,
+                            _ => l.scale.y,
+                        })
+                        .unwrap_or(0.0)
+                },
+                move |v| {
+                    let mut s = sh_set.borrow_mut();
+                    if let Some(l) = s.project.layers.get_mut(selected) {
+                        match key {
+                            "px" => l.position.x = v,
+                            "py" => l.position.y = v,
+                            "sx" => l.scale.x = v,
+                            _ => l.scale.y = v,
+                        }
+                        l.fit_mode = "custom".into();
+                    }
+                    s.render_dirty = true;
+                },
+            ));
+        }
+        {
+            let sh_get = shared.clone();
+            let sh_set = shared.clone();
+            col = col.child(slider_row(
+                theme,
+                "Rotation (deg)",
+                -180.0,
+                180.0,
+                1.0,
+                0,
+                move || {
+                    sh_get
+                        .borrow()
+                        .project
+                        .layers
+                        .get(selected)
+                        .map(|l| l.rotation.to_degrees())
+                        .unwrap_or(0.0)
+                },
+                move |v| {
+                    let mut s = sh_set.borrow_mut();
+                    if let Some(l) = s.project.layers.get_mut(selected) {
+                        l.rotation = v.to_radians();
+                        l.fit_mode = "custom".into();
+                    }
+                    s.render_dirty = true;
+                },
+            ));
+        }
+        {
+            let sh_get = shared.clone();
+            let sh_set = shared.clone();
+            col = col.child(slider_row(
+                theme,
+                "Opacity",
+                0.0,
+                1.0,
+                0.01,
+                2,
+                move || {
+                    sh_get
+                        .borrow()
+                        .project
+                        .layers
+                        .get(selected)
+                        .map(|l| l.opacity)
+                        .unwrap_or(1.0)
+                },
+                move |v| {
+                    let mut s = sh_set.borrow_mut();
+                    if let Some(l) = s.project.layers.get_mut(selected) {
+                        l.opacity = v;
+                    }
+                    s.render_dirty = true;
+                },
+            ));
+        }
+        col = col.child(Text::small("Anchor (pivot)", theme).tone(Tone::Muted));
+        col = col.child(grid3x3(theme, shared, selected, true));
+        col = col.child(Text::small("Align to canvas", theme).tone(Tone::Muted));
+        col = col.child(grid3x3(theme, shared, selected, false));
+
+        // per-layer shader
+        let shader_id = normalize_layer_shader(&layer.shader_path);
+        let def = layer_def(shader_id);
+        let sh_prev = shared.clone();
+        let sh_next = shared.clone();
+        col = col.child(cycle_row(
+            theme,
+            "Shader",
+            def.label,
+            move |_, _| shift_layer_shader(&sh_prev, selected, -1),
+            move |_, _| shift_layer_shader(&sh_next, selected, 1),
+        ));
+        for p in def.params {
+            let pname = p.name.to_string();
+            match p.kind {
+                ParamKind::Float => {
+                    let sh_get = shared.clone();
+                    let sh_set = shared.clone();
+                    let get_name = pname.clone();
+                    let set_name = pname.clone();
+                    col = col.child(slider_row(
+                        theme,
+                        p.label,
+                        p.min,
+                        p.max,
+                        p.step,
+                        if p.step < 0.1 { 2 } else { 1 },
+                        move || {
+                            sh_get
+                                .borrow()
+                                .project
+                                .layers
+                                .get(selected)
+                                .map(|l| wp_core::shaders::layer_param_f32(l, def, &get_name))
+                                .unwrap_or(p.default)
+                        },
+                        move |v| {
+                            let mut s = sh_set.borrow_mut();
+                            if let Some(l) = s.project.layers.get_mut(selected) {
+                                l.set_f32_param(&set_name, v);
+                            }
+                            s.render_dirty = true;
+                        },
+                    ));
+                }
+                ParamKind::Color => {
+                    col = col.child(color_row(
+                        theme,
+                        shared,
+                        p.label,
+                        ColorTarget::LayerParamColor(selected, pname),
+                        bindings,
+                    ));
+                }
+            }
+        }
+        let sh = shared.clone();
+        col = col.child(
+            Row::new().gap(6.0).child(
+                IconButton::new(theme, icons::TRASH, Some("Delete Layer"))
+                    .danger()
+                    .on_click(move |_, _| {
+                        let mut s = sh.borrow_mut();
+                        let idx = s.selected;
+                        let is_bg = s
+                            .project
+                            .layers
+                            .get(idx)
+                            .map(|l| l.is_background())
+                            .unwrap_or(true);
+                        if !is_bg {
+                            s.project.layers.remove(idx);
+                            s.selected = idx.min(s.project.layers.len().saturating_sub(1));
+                            s.picker = None;
+                            s.ui_dirty = true;
+                            s.render_dirty = true;
+                            s.status = "Layer deleted".into();
+                        } else {
+                            s.status = "The background layer cannot be deleted".into();
+                        }
+                    }),
+            ),
+        );
+    }
+
+    // ---- Global / post processing ----
+    col = col.child(group_divider(theme));
+    col = col.child(section_header(
+        theme,
+        icons::MOON,
+        "GLOBAL SHADER & EFFECTS",
+    ));
+    let global_id = normalize_global_shader(&project.global_shader);
+    let gdef = global_def(global_id);
+    {
+        let sh_prev = shared.clone();
+        let sh_next = shared.clone();
+        col = col.child(cycle_row(
+            theme,
+            "Global",
+            gdef.label,
+            move |_, _| shift_global_shader(&sh_prev, -1),
+            move |_, _| shift_global_shader(&sh_next, 1),
+        ));
+    }
+    if global_id == "duotone" {
+        col = col.child(color_row(
+            theme,
+            shared,
+            "Shadow Color",
+            ColorTarget::GlobalParam("color_a".into()),
+            bindings,
+        ));
+        col = col.child(color_row(
+            theme,
+            shared,
+            "Light Color",
+            ColorTarget::GlobalParam("color_b".into()),
+            bindings,
+        ));
+        let sh_get = shared.clone();
+        let sh_set = shared.clone();
+        col = col.child(slider_row(
+            theme,
+            "Amount",
+            0.0,
+            1.0,
+            0.01,
+            2,
+            move || {
+                sh_get
+                    .borrow()
+                    .project
+                    .global_shader_params
+                    .get("amount")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(1.0)
+            },
+            move |v| {
+                sh_set
+                    .borrow_mut()
+                    .project
+                    .global_shader_params
+                    .insert("amount".into(), serde_json::Value::from(v as f64));
+                sh_set.borrow_mut().render_dirty = true;
+            },
+        ));
+    } else {
+        for (label, kind, key, min, max, step, decimals, missing_default) in [
+            ("Noise Amount", "noise", "amount", 0.0, 1.0, 0.01, 2, 0.0),
+            ("Noise Scale", "noise", "scale", 1.0, 64.0, 0.5, 1, 8.0),
+            ("Grain Amount", "grain", "amount", 0.0, 1.0, 0.01, 2, 0.0),
+            ("Grain Scale", "grain", "scale", 1.0, 32.0, 0.5, 1, 4.0),
+            (
+                "Vignette Amount",
+                "vignette",
+                "amount",
+                0.0,
+                1.0,
+                0.01,
+                2,
+                0.0,
+            ),
+            (
+                "Vignette Softness",
+                "vignette",
+                "softness",
+                0.0,
+                1.0,
+                0.01,
+                2,
+                0.5,
+            ),
+        ] {
+            let sh_get = shared.clone();
+            let sh_set = shared.clone();
+            let kind_s = kind.to_string();
+            let key_s = key.to_string();
+            let kind_ss = kind.to_string();
+            let key_ss = key.to_string();
+            col = col.child(slider_row(
+                theme,
+                label,
+                min,
+                max,
+                step,
+                decimals,
+                move || effect_get(&sh_get.borrow().project, &kind_s, &key_s, missing_default),
+                move |v| {
+                    effect_set(&mut sh_set.borrow_mut().project, &kind_ss, &key_ss, v);
+                    sh_set.borrow_mut().render_dirty = true;
+                },
+            ));
+        }
+    }
+
+    col
+}
+
+// Shader/setting cycling helpers -------------------------------------------------
+
+fn shift_canvas(shared: &Rc<RefCell<Shared>>, w: i64, h: i64, dir: i32) {
+    let presets = wp_core::Canvas::PRESETS;
+    let cur = presets
+        .iter()
+        .position(|p| p.1 == w && p.2 == h)
+        .unwrap_or(0) as i32;
+    let n = presets.len() as i32;
+    let next = ((cur + dir) % n + n) % n;
+    let mut s = shared.borrow_mut();
+    s.project.canvas.width = presets[next as usize].1;
+    s.project.canvas.height = presets[next as usize].2;
+    s.ui_dirty = true;
+    s.render_dirty = true;
+}
+
+fn shift_bg_shader(shared: &Rc<RefCell<Shared>>, dir: i32) {
+    let mut s = shared.borrow_mut();
+    let defs = background_shaders();
+    let cur = s
+        .project
+        .background_layer()
+        .map(|b| normalize_background_shader(&b.shader_path))
+        .unwrap_or("gradient");
+    let idx = defs.iter().position(|d| d.id == cur).unwrap_or(0) as i32;
+    let n = defs.len() as i32;
+    let nid = defs[(((idx + dir) % n + n) % n) as usize].id;
+    if let Some(bg) = s.project.background_layer_mut() {
+        bg.shader_path = format!("res://shaders/{nid}.gdshader");
+    }
+    s.picker = None;
+    s.ui_dirty = true;
+    s.render_dirty = true;
+}
+
+fn shift_bg_type(shared: &Rc<RefCell<Shared>>, dir: i32) {
+    let mut s = shared.borrow_mut();
+    let types = ["solid", "linear_gradient", "radial_gradient"];
+    if let Some(bg) = s.project.background_layer_mut() {
+        let idx = types.iter().position(|t| *t == bg.bg_type).unwrap_or(1) as i32;
+        let n = types.len() as i32;
+        bg.bg_type = types[(((idx + dir) % n + n) % n) as usize].into();
+    }
+    s.ui_dirty = true;
+    s.render_dirty = true;
+}
+
+fn shift_halign(shared: &Rc<RefCell<Shared>>, dir: i32) {
+    let mut s = shared.borrow_mut();
+    let aligns = ["left", "center", "right"];
+    let selected = s.selected;
+    if let Some(l) = s.project.layers.get_mut(selected) {
+        let idx = aligns.iter().position(|a| *a == l.h_align).unwrap_or(0) as i32;
+        let n = aligns.len() as i32;
+        l.h_align = aligns[(((idx + dir) % n + n) % n) as usize].into();
+    }
+    s.user_after_layer_edit();
+}
+
+impl Shared {
+    fn user_after_layer_edit(&mut self) {
+        self.ui_dirty = true;
+        self.render_dirty = true;
+    }
+}
+
+fn shift_fit_mode(shared: &Rc<RefCell<Shared>>, selected: usize, dir: i32) {
+    let mut s = shared.borrow_mut();
+    let modes = ["custom", "fit", "fill", "stretch", "center", "keep_aspect"];
+    if let Some(l) = s.project.layers.get_mut(selected) {
+        let idx = modes.iter().position(|m| *m == l.fit_mode).unwrap_or(0) as i32;
+        let n = modes.len() as i32;
+        l.fit_mode = modes[(((idx + dir) % n + n) % n) as usize].into();
+    }
+    s.ui_dirty = true;
+    s.render_dirty = true;
+}
+
+fn shift_layer_shader(shared: &Rc<RefCell<Shared>>, selected: usize, dir: i32) {
+    let mut s = shared.borrow_mut();
+    let defs = layer_shaders();
+    let cur = s
+        .project
+        .layers
+        .get(selected)
+        .map(|l| normalize_layer_shader(&l.shader_path))
+        .unwrap_or(NO_SHADER);
+    let idx = defs.iter().position(|d| d.id == cur).unwrap_or(0) as i32;
+    let n = defs.len() as i32;
+    let nid = defs[(((idx + dir) % n + n) % n) as usize].id;
+    if let Some(l) = s.project.layers.get_mut(selected) {
+        l.shader_path = if nid == NO_SHADER {
+            String::new()
+        } else {
+            format!("res://shaders/{nid}.gdshader")
+        };
+    }
+    s.picker = None;
+    s.ui_dirty = true;
+    s.render_dirty = true;
+}
+
+fn shift_global_shader(shared: &Rc<RefCell<Shared>>, dir: i32) {
+    let mut s = shared.borrow_mut();
+    let defs = global_shaders();
+    let cur = normalize_global_shader(&s.project.global_shader);
+    let idx = defs.iter().position(|d| d.id == cur).unwrap_or(0) as i32;
+    let n = defs.len() as i32;
+    let nid = defs[(((idx + dir) % n + n) % n) as usize].id;
+    s.project.global_shader = format!("res://shaders/{nid}.gdshader");
+    s.picker = None;
+    s.ui_dirty = true;
+    s.render_dirty = true;
+}
+
+fn layer_action_label(action: LayerAction) -> &'static str {
+    match action {
+        LayerAction::BringForward => "Bring Forward",
+        LayerAction::SendBackward => "Send Backward",
+        LayerAction::BringToFront => "Bring to Front",
+        LayerAction::SendToBack => "Send to Back",
+        LayerAction::Duplicate => "Duplicate",
+        LayerAction::Delete => "Delete Layer",
+    }
+}
+
+/// Applies a layer-list context menu action. The background layer always stays
+/// at index 0 and cannot be reordered/duplicated/deleted.
+fn apply_layer_action(shared: &Rc<RefCell<Shared>>, action: LayerAction, idx: usize) {
+    let mut s = shared.borrow_mut();
+    let len = s.project.layers.len();
+    if idx >= len {
+        return;
+    }
+    let is_bg = s.project.layers[idx].is_background();
+    if is_bg {
+        return;
+    }
+    let min_idx = if s.project.background_index().is_some() {
+        1
+    } else {
+        0
+    };
+    let new_selected;
+    match action {
+        LayerAction::BringForward => {
+            if idx + 1 >= len {
+                return;
+            }
+            s.project.layers.swap(idx, idx + 1);
+            new_selected = idx + 1;
+        }
+        LayerAction::SendBackward => {
+            if idx <= min_idx {
+                return;
+            }
+            s.project.layers.swap(idx, idx - 1);
+            new_selected = idx - 1;
+        }
+        LayerAction::BringToFront => {
+            if idx + 1 >= len {
+                return;
+            }
+            let layer = s.project.layers.remove(idx);
+            s.project.layers.push(layer);
+            new_selected = s.project.layers.len() - 1;
+        }
+        LayerAction::SendToBack => {
+            if idx <= min_idx {
+                return;
+            }
+            let layer = s.project.layers.remove(idx);
+            s.project.layers.insert(min_idx, layer);
+            new_selected = min_idx;
+        }
+        LayerAction::Duplicate => {
+            let mut copy = s.project.layers[idx].clone();
+            copy.position.x += 0.03;
+            copy.position.y += 0.03;
+            s.project.layers.insert(idx + 1, copy);
+            new_selected = idx + 1;
+        }
+        LayerAction::Delete => {
+            s.project.layers.remove(idx);
+            new_selected = idx.min(s.project.layers.len().saturating_sub(1));
+        }
+    }
+    s.selected = new_selected;
+    s.picker = None;
+    s.ui_dirty = true;
+    s.render_dirty = true;
+    s.status = format!("Layer: {}", layer_action_label(action));
+}
+
+// ---------------------------------------------------------------------------
+// AppLogic
+// ---------------------------------------------------------------------------
+
+impl StudioApp {
+    fn open_context_menu(&mut self, idx: usize, pos: Vec2) {
+        let (can_forward, can_backward, can_front, can_back, can_dup, is_bg) = {
+            let s = self.shared.borrow();
+            let layers = &s.project.layers;
+            if idx >= layers.len() {
+                return;
+            }
+            let is_bg = layers[idx].is_background();
+            let min_idx = if s.project.background_index().is_some() {
+                1
+            } else {
+                0
+            };
+            let len = layers.len();
+            (
+                !is_bg && idx + 1 < len,
+                !is_bg && idx > min_idx,
+                !is_bg && idx + 1 < len,
+                !is_bg && idx > min_idx,
+                !is_bg,
+                is_bg,
+            )
+        };
+        let theme = self.theme;
+        let shared = self.shared.clone();
+        let item = move |label: &str, action: LayerAction, disabled: bool, destructive: bool| {
+            let sh = shared.clone();
+            let mut mi = MenuItem::new(label, theme).disabled(disabled);
+            if destructive {
+                mi = mi.destructive();
+            }
+            mi.on_click(move |_, _| {
+                sh.borrow_mut().menu_action = Some((action, idx));
+            })
+        };
+        self.overlays.menu_at(pos, move |tree, node| {
+            let menu = Menu::new(theme)
+                .min_width(190.0)
+                .item(item(
+                    "Bring Forward",
+                    LayerAction::BringForward,
+                    !can_forward,
+                    false,
+                ))
+                .item(item(
+                    "Send Backward",
+                    LayerAction::SendBackward,
+                    !can_backward,
+                    false,
+                ))
+                .item(item(
+                    "Bring to Front",
+                    LayerAction::BringToFront,
+                    !can_front,
+                    false,
+                ))
+                .item(item(
+                    "Send to Back",
+                    LayerAction::SendToBack,
+                    !can_back,
+                    false,
+                ))
+                .separator()
+                .item(item("Duplicate", LayerAction::Duplicate, !can_dup, false))
+                .separator()
+                .item(item("Delete Layer", LayerAction::Delete, is_bg, true));
+            tree.add_child(node, menu);
+        });
+    }
+
+    fn rebuild_ui(
+        &mut self,
+        measurer: Option<Rc<dyn TextMeasurer>>,
+        clipboard: Option<Rc<RefCell<dyn Clipboard>>>,
+    ) {
+        let scroll_state = self
+            .built
+            .as_ref()
+            .map(|b| b.scroll.clone())
+            .unwrap_or_else(ScrollViewState::new);
+        let (mut tree, built) = build_ui(self.theme, &self.shared, scroll_state);
+        if let Some(m) = measurer {
+            igui_ui::set_text_measurer(&mut tree, m.clone());
+            self.overlays.set_text_measurer(m);
+        }
+        if let Some(cb) = clipboard {
+            igui_ui::set_clipboard(&mut tree, cb.clone());
+            self.overlays.set_clipboard(cb);
+        }
+        self.tree = tree;
+        self.built = Some(built);
+        self.shared.borrow_mut().ui_dirty = false;
+    }
+
+    fn handle_requests(&mut self) {
+        let Some(req) = self.shared.borrow_mut().pending.take() else {
+            return;
+        };
+        match req {
+            Request::Preset(name) => match wp_core::presets::load_named(name) {
+                Ok(mut p) => {
+                    wp_assets::refresh_device_info_layers(&mut p);
+                    let mut s = self.shared.borrow_mut();
+                    s.project = p;
+                    s.selected = 0;
+                    s.playing = false;
+                    s.picker = None;
+                    s.ui_dirty = true;
+                    s.render_dirty = true;
+                    s.status = format!("Loaded preset: {name}");
+                }
+                Err(e) => self.set_status(format!("Preset error: {e}")),
+            },
+            Request::Open => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Wallpaper project", &["json"])
+                    .set_title("Open wallpaper project")
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|s| Project::from_json_str(&s))
+                    {
+                        Ok(mut p) => {
+                            wp_assets::refresh_device_info_layers(&mut p);
+                            let mut s = self.shared.borrow_mut();
+                            s.project = p;
+                            s.selected = 0;
+                            s.playing = false;
+                            s.picker = None;
+                            s.ui_dirty = true;
+                            s.render_dirty = true;
+                            s.status = format!("Opened {}", path.display());
+                        }
+                        Err(e) => self.set_status(format!("Open failed: {e}")),
+                    }
+                }
+            }
+            Request::Save => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Wallpaper project", &["json"])
+                    .set_file_name("wallpaper.json")
+                    .set_title("Save wallpaper project")
+                    .save_file()
+                {
+                    let json = self.shared.borrow().project.to_json_pretty();
+                    match std::fs::write(&path, json) {
+                        Ok(()) => self.set_status(format!("Saved {}", path.display())),
+                        Err(e) => self.set_status(format!("Save failed: {e}")),
+                    }
+                }
+            }
+            Request::Export(png) => {
+                let ext = if png { "png" } else { "jpg" };
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(if png { "PNG image" } else { "JPEG image" }, &[ext])
+                    .set_file_name(format!("wallpaper.{ext}"))
+                    .set_title("Export wallpaper")
+                    .save_file()
+                {
+                    self.export_to(&path);
+                }
+            }
+            Request::SetWallpaper => {
+                let path = wallpaper_output_path();
+                if self.export_to(&path) {
+                    match wp_platform::set_wallpaper(&path) {
+                        Ok(()) => {
+                            cleanup_old_wallpapers(&path);
+                            self.set_status(format!(
+                                "Desktop wallpaper updated: {}",
+                                path.display()
+                            ));
+                        }
+                        Err(e) => self.set_status(format!("Set wallpaper failed: {e}")),
+                    }
+                }
+            }
+            Request::AddImage(logo) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Images & SVG", &["png", "jpg", "jpeg", "webp", "svg"])
+                    .set_title("Choose image")
+                    .pick_file()
+                {
+                    let mut s = self.shared.borrow_mut();
+                    let mut layer = Layer::image(if logo { "logo" } else { "image" });
+                    layer.texture_path = path.to_string_lossy().to_string();
+                    s.project.add_layer(layer);
+                    s.selected = s.project.layers.len() - 1;
+                    s.picker = None;
+                    s.ui_dirty = true;
+                    s.render_dirty = true;
+                    s.status = format!("Added {}", path.display());
+                }
+            }
+            Request::PickTexture(idx) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Images & SVG", &["png", "jpg", "jpeg", "webp", "svg"])
+                    .set_title("Choose image")
+                    .pick_file()
+                {
+                    let mut s = self.shared.borrow_mut();
+                    if let Some(l) = s.project.layers.get_mut(idx) {
+                        l.texture_path = path.to_string_lossy().to_string();
+                    }
+                    s.ui_dirty = true;
+                    s.render_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn set_status(&mut self, text: String) {
+        self.shared.borrow_mut().status = text;
+    }
+
+    /// Full-resolution render + save; refreshes device-info layers first.
+    fn export_to(&mut self, path: &std::path::Path) -> bool {
+        let mut project = self.shared.borrow().project.clone();
+        wp_assets::refresh_device_info_layers(&mut project);
+        self.shared.borrow_mut().project = project.clone();
+        let (w, h) = (
+            project.canvas.width.max(1) as u32,
+            project.canvas.height.max(1) as u32,
+        );
+        let result = match &mut self.compositor {
+            Some(comp) => comp.render(&project, w, h, None),
+            None => match Compositor::new_headless() {
+                Ok(mut c) => {
+                    let r = c.render(&project, w, h, None);
+                    self.compositor = Some(c);
+                    r
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match result {
+            Ok(out) => {
+                let extra = if out.errors.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} layer issue(s))", out.errors.len())
+                };
+                match out.save(&path.to_string_lossy()) {
+                    Ok(()) => {
+                        self.set_status(format!(
+                            "Exported {}×{} → {}{}",
+                            w,
+                            h,
+                            path.display(),
+                            extra
+                        ));
+                        self.shared.borrow_mut().ui_dirty = true;
+                        true
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Export failed: {e}"));
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                self.set_status(format!("Render failed: {e}"));
+                false
+            }
+        }
+    }
+
+    fn render_preview(&mut self, backend: Option<SharedBackend>, full_quality: bool) {
+        if self.compositor.is_none() {
+            let Some(backend) = backend.as_ref() else {
+                return;
+            };
+            let (device, queue) = {
+                let b = backend.borrow();
+                (b.device().clone(), b.queue().clone())
+            };
+            match Compositor::from_device(device, queue) {
+                Ok(c) => self.compositor = Some(c),
+                Err(e) => {
+                    self.shared.borrow_mut().status = format!("GPU init failed: {e}");
+                    return;
+                }
+            }
+        }
+        let (project, time, playing) = {
+            let s = self.shared.borrow();
+            (s.project.clone(), s.preview_time, s.playing)
+        };
+        let heavy = heavy_background(&project);
+        let area = self.preview_area_rect();
+        let full = preview_size_for(area, &project, self.dpr, FULL_MAX_DIM);
+        let fast = preview_size_for(area, &project, self.dpr, FAST_MAX_DIM);
+
+        // Progressive quality: heavy shaders (nebula) and playback use the fast
+        // resolution immediately; idle edits are refined to full DPI after a
+        // short debounce. Cheap shaders render full quality straight away.
+        let (pw, ph, schedule_refine) = if full_quality {
+            (full.0, full.1, false)
+        } else if playing {
+            (fast.0, fast.1, false)
+        } else if heavy && full != fast {
+            (fast.0, fast.1, true)
+        } else {
+            (full.0, full.1, false)
+        };
+        if full_quality {
+            self.refine_at = None;
+        } else if schedule_refine {
+            self.refine_at =
+                Some(Instant::now() + std::time::Duration::from_millis(REFINE_DELAY_MS));
+        } else if !playing {
+            self.refine_at = None;
+        }
+
+        let time_override = if playing { Some(time) } else { None };
+        let result = self
+            .compositor
+            .as_mut()
+            .unwrap()
+            .render(&project, pw, ph, time_override);
+        match result {
+            Ok(out) => {
+                if let Some(backend) = backend.as_ref() {
+                    let mut b = backend.borrow_mut();
+                    let _ = b.update_texture(PREVIEW_TEX, pw, ph, &out.rgba);
+                }
+                self.preview_ready = true;
+                self.preview_tex_size = (pw, ph);
+                if !out.errors.is_empty() {
+                    self.shared.borrow_mut().status = format!("⚠ {}", out.errors.join(" · "));
+                }
+            }
+            Err(e) => {
+                self.shared.borrow_mut().status = format!("Render error: {e}");
+            }
+        }
+        self.shared.borrow_mut().render_dirty = false;
+    }
+
+    fn preview_area_rect(&self) -> Option<Rect> {
+        let id = self.built.as_ref()?.preview_slot.get()?;
+        let ctrl = self.tree.data::<Control>(id)?;
+        Some(ctrl.data.rect)
+    }
+
+    fn preview_image_rect_now(&self) -> Option<Rect> {
+        let area = self.preview_area_rect()?;
+        let (cw, ch) = {
+            let s = self.shared.borrow();
+            canvas_dims(&s.project)
+        };
+        Some(preview_image_rect(area, cw, ch))
+    }
+
+    fn norm_to_screen(img: Rect, p: [f32; 2]) -> Vec2 {
+        Vec2::new(
+            img.left() + p[0] * img.size.width,
+            img.top() + p[1] * img.size.height,
+        )
+    }
+
+    fn handle_preview_down(&mut self, pos: Vec2) -> bool {
+        let Some(area) = self.preview_area_rect() else {
+            return false;
+        };
+        let (cw, ch) = {
+            let s = self.shared.borrow();
+            canvas_dims(&s.project)
+        };
+        let img = preview_image_rect(area, cw, ch);
+        if !img.contains(pos) {
+            return false;
+        }
+        let n = [
+            (pos.x - img.left()) / img.size.width,
+            (pos.y - img.top()) / img.size.height,
+        ];
+        let selected = self.shared.borrow().selected;
+
+        // Handles for the selected non-background layer.
+        let mut arm: Option<DragMode> = None;
+        {
+            let s = self.shared.borrow();
+            let is_bg = s
+                .project
+                .layers
+                .get(selected)
+                .map(|l| l.is_background())
+                .unwrap_or(true);
+            if !is_bg {
+                if let Some(comp) = self.compositor.as_ref() {
+                    if let Some(quad) = geometry_for_layer(&comp.last_geometries, selected) {
+                        let sq: Vec<Vec2> =
+                            quad.iter().map(|p| Self::norm_to_screen(img, *p)).collect();
+                        let layer = &s.project.layers[selected];
+                        let anchor_n = [
+                            quad[0][0]
+                                + layer.anchor.x * (quad[1][0] - quad[0][0])
+                                + layer.anchor.y * (quad[3][0] - quad[0][0]),
+                            quad[0][1]
+                                + layer.anchor.x * (quad[1][1] - quad[0][1])
+                                + layer.anchor.y * (quad[3][1] - quad[0][1]),
+                        ];
+                        let anchor_px = [anchor_n[0] * cw, anchor_n[1] * ch];
+                        let mid = Vec2::new((sq[0].x + sq[1].x) * 0.5, (sq[0].y + sq[1].y) * 0.5);
+                        let center =
+                            Vec2::new((sq[0].x + sq[2].x) * 0.5, (sq[0].y + sq[2].y) * 0.5);
+                        let mut dir = Vec2::new(mid.x - center.x, mid.y - center.y);
+                        let len = (dir.x * dir.x + dir.y * dir.y).sqrt();
+                        if len > 0.01 {
+                            dir = Vec2::new(dir.x / len, dir.y / len);
+                        }
+                        let rot_pt = Vec2::new(mid.x + dir.x * 26.0, mid.y + dir.y * 26.0);
+                        if (pos.x - rot_pt.x).powi(2) + (pos.y - rot_pt.y).powi(2) <= 12.0 * 12.0 {
+                            let p_px = [n[0] * cw, n[1] * ch];
+                            let start_angle =
+                                (p_px[1] - anchor_px[1]).atan2(p_px[0] - anchor_px[0]);
+                            arm = Some(DragMode::Rotate {
+                                anchor_px,
+                                start_angle,
+                                start_rot: layer.rotation,
+                            });
+                        } else {
+                            for corner in &sq {
+                                if (pos.x - corner.x).powi(2) + (pos.y - corner.y).powi(2)
+                                    <= 11.0 * 11.0
+                                {
+                                    let p_px = [n[0] * cw, n[1] * ch];
+                                    let dist = ((p_px[0] - anchor_px[0]).powi(2)
+                                        + (p_px[1] - anchor_px[1]).powi(2))
+                                    .sqrt()
+                                    .max(0.001);
+                                    arm = Some(DragMode::Scale {
+                                        anchor_px,
+                                        start_dist: dist,
+                                        start_scale: [layer.scale.x, layer.scale.y],
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(mode) = arm {
+            self.begin_drag(selected, mode);
+            return true;
+        }
+
+        // Hit test the layers (topmost first).
+        let hit = self
+            .compositor
+            .as_ref()
+            .and_then(|c| hit_test(&c.last_geometries, n[0], n[1]));
+        if let Some(idx) = hit {
+            let mut s = self.shared.borrow_mut();
+            let changed = s.selected != idx;
+            s.selected = idx;
+            if changed {
+                s.ui_dirty = true;
+            }
+            let is_bg = s
+                .project
+                .layers
+                .get(idx)
+                .map(|l| l.is_background())
+                .unwrap_or(false);
+            if !is_bg {
+                s.drag = Some(DragState {
+                    layer: idx,
+                    mode: DragMode::Move { last: n },
+                });
+            }
+            return true;
+        }
+        false
+    }
+
+    fn begin_drag(&mut self, layer: usize, mode: DragMode) {
+        self.shared.borrow_mut().drag = Some(DragState { layer, mode });
+    }
+
+    fn handle_drag_move(&mut self, pos: Vec2) -> bool {
+        let Some(img) = self.preview_image_rect_now() else {
+            return false;
+        };
+        let img_w = img.size.width.max(1.0);
+        let img_h = img.size.height.max(1.0);
+        let n = [(pos.x - img.left()) / img_w, (pos.y - img.top()) / img_h];
+        let (cw, ch) = {
+            let s = self.shared.borrow();
+            canvas_dims(&s.project)
+        };
+        let mut s = self.shared.borrow_mut();
+        let Shared {
+            project,
+            drag,
+            render_dirty,
+            ..
+        } = &mut *s;
+        let Some(drag) = drag.as_mut() else {
+            return false;
+        };
+        let Some(layer) = project.layers.get_mut(drag.layer) else {
+            return false;
+        };
+        match &mut drag.mode {
+            DragMode::Move { last } => {
+                let dx = n[0] - last[0];
+                let dy = n[1] - last[1];
+                layer.position.x += dx;
+                layer.position.y += dy;
+                *last = n;
+            }
+            DragMode::Scale {
+                anchor_px,
+                start_dist,
+                start_scale,
+            } => {
+                let p_px = [n[0] * cw, n[1] * ch];
+                let dist =
+                    ((p_px[0] - anchor_px[0]).powi(2) + (p_px[1] - anchor_px[1]).powi(2)).sqrt();
+                let f = (dist / start_dist.max(0.001)).clamp(0.02, 20.0);
+                layer.scale = WVec2::new(
+                    (start_scale[0] * f).clamp(0.02, 20.0),
+                    (start_scale[1] * f).clamp(0.02, 20.0),
+                );
+            }
+            DragMode::Rotate {
+                anchor_px,
+                start_angle,
+                start_rot,
+            } => {
+                let p_px = [n[0] * cw, n[1] * ch];
+                let angle = (p_px[1] - anchor_px[1]).atan2(p_px[0] - anchor_px[0]);
+                layer.rotation = *start_rot + (angle - *start_angle);
+            }
+        }
+        layer.fit_mode = "custom".into();
+        *render_dirty = true;
+        true
+    }
+
+    fn handle_drag_end(&mut self) {
+        let mut s = self.shared.borrow_mut();
+        if s.drag.take().is_some() {
+            s.ui_dirty = true;
+            s.render_dirty = true;
+        }
+    }
+}
+
+impl AppLogic for StudioApp {
+    fn init(&mut self, ctx: &InitContext<'_>) {
+        let measurer = ctx.service::<Rc<dyn TextMeasurer>>().cloned();
+        let clipboard = ctx.service::<Rc<RefCell<dyn Clipboard>>>().cloned();
+        self.rebuild_ui(measurer, clipboard);
+    }
+
+    fn event(&mut self, _ctx: &EventContext<'_>, event: &InputEvent) -> EventResult {
+        if self.overlays.handle_input(event).is_handled() {
+            return EventResult::Handled;
+        }
+        if self.shared.borrow().drag.is_some() {
+            match event {
+                InputEvent::PointerMove { position } => {
+                    self.handle_drag_move(*position);
+                    return EventResult::Handled;
+                }
+                InputEvent::PointerUp { .. } => {
+                    self.handle_drag_end();
+                    return EventResult::Handled;
+                }
+                _ => {}
+            }
+        }
+        if igui_ui::route_input(&mut self.tree, event).is_handled() {
+            return EventResult::Handled;
+        }
+        if let InputEvent::PointerDown {
+            position,
+            button: PointerButton::Left,
+        } = event
+        {
+            if self.handle_preview_down(*position) {
+                return EventResult::Handled;
+            }
+        }
+        if let InputEvent::PointerDown {
+            position,
+            button: PointerButton::Right,
+        } = event
+        {
+            // Right click on a layer in the preview opens the same context menu.
+            if let Some(img) = self.preview_image_rect_now() {
+                if img.contains(*position) {
+                    let n = [
+                        (position.x - img.left()) / img.size.width.max(1.0),
+                        (position.y - img.top()) / img.size.height.max(1.0),
+                    ];
+                    if let Some(idx) = self
+                        .compositor
+                        .as_ref()
+                        .and_then(|c| hit_test(&c.last_geometries, n[0], n[1]))
+                    {
+                        let mut s = self.shared.borrow_mut();
+                        if s.selected != idx {
+                            s.selected = idx;
+                            s.ui_dirty = true;
+                        }
+                        s.context_menu = Some((idx, *position));
+                        return EventResult::Handled;
+                    }
+                }
+            }
+        }
+        EventResult::Ignored
+    }
+
+    fn update(&mut self, ctx: &FrameContext<'_>) {
+        self.overlays.update(ctx.delta());
+        // 0. Sync the hex input when the colour picker changed a colour.
+        if self.shared.borrow().picker_changed {
+            self.shared.borrow_mut().picker_changed = false;
+            let picker = self.shared.borrow().picker.clone();
+            if let Some(picker) = picker {
+                let hex = {
+                    let s = self.shared.borrow();
+                    current_color(&s.project, &picker.target).to_hex()
+                };
+                if let Some(built) = self.built.as_mut() {
+                    for b in built.bindings.iter_mut() {
+                        if color_target_of_text(&b.target).as_ref() == Some(&picker.target) {
+                            if b.editor.borrow().text() != hex {
+                                b.editor.borrow_mut().set_text(hex.clone());
+                            }
+                            b.last = hex.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Drain live text-field edits into the project.
+        let mut changed_lasts: Vec<(usize, String)> = Vec::new();
+        if let Some(built) = self.built.as_ref() {
+            for (i, binding) in built.bindings.iter().enumerate() {
+                let current = binding.editor.borrow().text().to_string();
+                if current != binding.last {
+                    let mut s = self.shared.borrow_mut();
+                    if apply_text_target(&mut s, &binding.target, &current) {
+                        s.render_dirty = true;
+                    }
+                    changed_lasts.push((i, current));
+                }
+            }
+        }
+        if let (Some(built), false) = (self.built.as_mut(), changed_lasts.is_empty()) {
+            for (i, current) in changed_lasts {
+                if let Some(b) = built.bindings.get_mut(i) {
+                    b.last = current;
+                }
+            }
+        }
+
+        // 2. Pending high-level requests (dialogs / export).
+        self.handle_requests();
+
+        // 3. Playback time advance (fixed 30fps step).
+        {
+            let mut s = self.shared.borrow_mut();
+            if s.playing {
+                let step = 1.0 / 30.0;
+                s.play_accum += ctx.delta().min(0.1);
+                let mut advanced = false;
+                while s.play_accum >= step {
+                    s.play_accum -= step;
+                    s.preview_time += step;
+                    if s.preview_time > 10.0 {
+                        s.preview_time -= 10.0;
+                    }
+                    advanced = true;
+                }
+                if advanced {
+                    s.render_dirty = true;
+                }
+            }
+        }
+
+        // 3b. Drain a layer context-menu action (closes the menu + applies it).
+        if let Some((action, idx)) = self.shared.borrow_mut().menu_action.take() {
+            self.overlays.close_all();
+            apply_layer_action(&self.shared, action, idx);
+        }
+
+        // 4. Structural rebuild.
+        let ui_dirty = self.shared.borrow().ui_dirty;
+        if ui_dirty {
+            let measurer = ctx.service::<Rc<dyn TextMeasurer>>().cloned();
+            let clipboard = ctx.service::<Rc<RefCell<dyn Clipboard>>>().cloned();
+            self.rebuild_ui(measurer, clipboard);
+        }
+
+        // 4b. Open a requested layer context menu (right click on row/preview).
+        let menu_req = self.shared.borrow_mut().context_menu.take();
+        if let Some((idx, pos)) = menu_req {
+            self.open_context_menu(idx, pos);
+        }
+
+        // 5. Status text.
+        let status = self.shared.borrow().status.clone();
+        if status != self.status_shown {
+            self.status_shown = status.clone();
+            if let Some(id) = self.built.as_ref().and_then(|b| b.status_slot.get()) {
+                igui_components::set_text(&mut self.tree, id, status);
+            }
+        }
+
+        // 6. Render preview if needed (progressive: fast first, refine when idle).
+        self.dpr = ctx
+            .service::<SharedWindowState>()
+            .map(|state| state.borrow().scale_factor.max(1.0) as f32)
+            .unwrap_or(self.dpr);
+        let (playing, render_dirty) = {
+            let s = self.shared.borrow();
+            (s.playing, s.render_dirty)
+        };
+        if playing {
+            self.refine_at = None;
+        }
+        if render_dirty {
+            let backend = ctx.service::<SharedBackend>().cloned();
+            self.render_preview(backend, false);
+        }
+        if let Some(at) = self.refine_at {
+            if !playing && Instant::now() >= at {
+                let backend = ctx.service::<SharedBackend>().cloned();
+                self.render_preview(backend, true);
+            }
+        }
+    }
+
+    fn layout(&mut self, ctx: &FrameContext<'_>) {
+        let viewport = ctx.viewport();
+        igui_ui::layout(&mut self.tree, viewport);
+        self.tree.update();
+        if let Some(built) = self.built.as_mut() {
+            if built.scroll.sync(&mut self.tree) {
+                igui_ui::layout(&mut self.tree, viewport);
+            }
+        }
+        self.overlays.layout(&self.tree, viewport);
+        // Re-render the preview when the preview area size (or DPI) changes so
+        // the texture matches the displayed physical pixels.
+        if let Some(area) = self.preview_area_rect() {
+            if area.size.width > 1.0
+                && area.size.height > 1.0
+                && (area.size.width != self.last_preview_area.size.width
+                    || area.size.height != self.last_preview_area.size.height)
+            {
+                self.last_preview_area = area;
+                if self.preview_ready {
+                    self.shared.borrow_mut().render_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn paint(&mut self, ctx: &FrameContext<'_>, paint: &mut PaintContext) {
+        igui_ui::paint(&self.tree, paint);
+        let Some(area) = self.preview_area_rect() else {
+            return;
+        };
+        let (cw, ch, selected) = {
+            let s = self.shared.borrow();
+            let (cw, ch) = canvas_dims(&s.project);
+            (cw, ch, s.selected)
+        };
+        let img = preview_image_rect(area, cw, ch);
+        if self.preview_ready {
+            paint.draw_image(PREVIEW_TEX, img, None, Paint::solid(IColor::WHITE));
+        } else {
+            paint.draw_text(
+                "Rendering preview…",
+                Vec2::new(img.center().x, img.center().y),
+                13.0,
+                TextAlign::Center,
+                Paint::solid(self.theme.palette().muted),
+            );
+        }
+
+        // Device Guide overlay: dim everything outside the device's visible
+        // region, dashed frame, and a size/aspect label. Preview-only — it is
+        // never part of the exported image and never resizes the canvas.
+        let guide_info = {
+            let s = self.shared.borrow();
+            guide_rect_norm(&s.project, &s.guide)
+        };
+        if let Some((name, dw, dh, r)) = guide_info {
+            let gx0 = img.left() + r.origin.x * img.size.width;
+            let gy0 = img.top() + r.origin.y * img.size.height;
+            let gx1 = gx0 + r.size.width * img.size.width;
+            let gy1 = gy0 + r.size.height * img.size.height;
+            let vw = (r.size.width * cw).round() as i64;
+            let vh = (r.size.height * ch).round() as i64;
+            let dim = IColor::from_rgba8(0, 0, 0, 120);
+            paint.save();
+            paint.clip_rect(img);
+            // Dim outside strips (clamped to the preview image).
+            let (il, it, ir, ib) = (img.left(), img.top(), img.right(), img.bottom());
+            if gy0 > it {
+                paint.fill_rect(
+                    Rect::from_min_max(Vec2::new(il, it), Vec2::new(ir, gy0.min(ib))),
+                    dim,
+                );
+            }
+            if gy1 < ib {
+                paint.fill_rect(
+                    Rect::from_min_max(Vec2::new(il, gy1.max(it)), Vec2::new(ir, ib)),
+                    dim,
+                );
+            }
+            let mid_t = gy0.max(it);
+            let mid_b = gy1.min(ib);
+            if mid_b > mid_t {
+                if gx0 > il {
+                    paint.fill_rect(
+                        Rect::from_min_max(Vec2::new(il, mid_t), Vec2::new(gx0.min(ir), mid_b)),
+                        dim,
+                    );
+                }
+                if gx1 < ir {
+                    paint.fill_rect(
+                        Rect::from_min_max(Vec2::new(gx1.max(il), mid_t), Vec2::new(ir, mid_b)),
+                        dim,
+                    );
+                }
+            }
+            // Dashed reference frame.
+            let line = IColor::from_rgba8(0xff, 0xff, 0xff, 0xd8);
+            dashed_line(paint, Vec2::new(gx0, gy0), Vec2::new(gx1, gy0), line, 1.2);
+            dashed_line(paint, Vec2::new(gx1, gy0), Vec2::new(gx1, gy1), line, 1.2);
+            dashed_line(paint, Vec2::new(gx1, gy1), Vec2::new(gx0, gy1), line, 1.2);
+            dashed_line(paint, Vec2::new(gx0, gy1), Vec2::new(gx0, gy0), line, 1.2);
+            paint.restore();
+
+            // Label pill at the top-left of the preview image.
+            let label = format!(
+                "{name} · {dw}×{dh} px · visible {vw}×{vh} px ({:.2}:1)",
+                dw as f32 / dh.max(1) as f32
+            );
+            let font_size = 10.5;
+            let text_w = ctx
+                .service::<Rc<dyn TextMeasurer>>()
+                .map(|m| m.measure_run(&label, font_size))
+                .unwrap_or(label.chars().count() as f32 * 6.2);
+            // Label pill is horizontally centered on the preview image.
+            let lx = (img.center().x - text_w * 0.5)
+                .max(img.left() + 6.0)
+                .min((img.right() - text_w - 6.0).max(img.left() + 6.0));
+            let ly = img.top() + 8.0;
+            paint.fill_rounded_rect(
+                Rect::from_min_size(Vec2::new(lx - 4.0, ly - 3.0), Size::new(text_w + 8.0, 17.0)),
+                4.0,
+                IColor::from_rgba8(0, 0, 0, 155),
+            );
+            paint.draw_text(
+                label,
+                Vec2::new(lx, ly + 10.0),
+                font_size,
+                TextAlign::Left,
+                Paint::solid(IColor::from_rgba8(0xff, 0xff, 0xff, 0xdd)),
+            );
+        }
+        let selected_is_bg = self
+            .shared
+            .borrow()
+            .project
+            .layers
+            .get(selected)
+            .map(|l| l.is_background())
+            .unwrap_or(true);
+        if !selected_is_bg {
+            if let Some(comp) = self.compositor.as_ref() {
+                if let Some(quad) = geometry_for_layer(&comp.last_geometries, selected) {
+                    let sq: Vec<Vec2> =
+                        quad.iter().map(|p| Self::norm_to_screen(img, *p)).collect();
+                    let accent = self.theme.palette().accent;
+                    for i in 0..4 {
+                        paint.draw_line(sq[i], sq[(i + 1) % 4], 1.5, accent);
+                    }
+                    for c in &sq {
+                        let handle = Rect::from_min_size(
+                            Vec2::new(c.x - 4.5, c.y - 4.5),
+                            Size::new(9.0, 9.0),
+                        );
+                        paint.fill_rect(handle, IColor::WHITE);
+                        paint.stroke_rect(handle, 1.5, accent);
+                    }
+                    let mid = Vec2::new((sq[0].x + sq[1].x) * 0.5, (sq[0].y + sq[1].y) * 0.5);
+                    let center = Vec2::new((sq[0].x + sq[2].x) * 0.5, (sq[0].y + sq[2].y) * 0.5);
+                    let mut dir = Vec2::new(mid.x - center.x, mid.y - center.y);
+                    let len = (dir.x * dir.x + dir.y * dir.y).sqrt();
+                    if len > 0.01 {
+                        dir = Vec2::new(dir.x / len, dir.y / len);
+                    }
+                    let rot_pt = Vec2::new(mid.x + dir.x * 26.0, mid.y + dir.y * 26.0);
+                    paint.draw_line(mid, rot_pt, 1.5, accent);
+                    paint.fill_circle(rot_pt, 5.0, accent);
+                }
+            }
+        }
+        paint.stroke_rect(img, 1.0, IColor::from_rgba8(0xff, 0xff, 0xff, 0x22));
+        self.overlays.paint(paint);
+    }
+
+    fn needs_frame(&self) -> bool {
+        if self.refine_at.is_some() || self.overlays.is_animating() {
+            return true;
+        }
+        let s = self.shared.borrow();
+        s.playing
+            || s.render_dirty
+            || s.ui_dirty
+            || s.context_menu.is_some()
+            || s.menu_action.is_some()
+    }
+}
+
+/// Header/toolbar host: launches the GUI event loop.
+pub fn run(project: Project) {
+    let size = (1280.0, 720.0);
+    App::new(AppConfig {
+        title: "Wallpaper Studio".into(),
+        size,
+        ..Default::default()
+    })
+    .plugin(WinitPlugin::new(WindowConfig {
+        title: "Wallpaper Studio".into(),
+        size,
+        titlebar: TitlebarMode::Native,
+        ime: true,
+    }))
+    .plugin(WgpuPlugin::new(GpuConfig {
+        font: FontConfig::default(),
+        ..Default::default()
+    }))
+    .plugin(PointerPlugin)
+    .plugin(KeyboardPlugin)
+    .plugin(ImePlugin)
+    .plugin(TextMeasurePlugin)
+    .plugin(ClipboardPlugin)
+    .logic(StudioApp::new(project))
+    .build()
+    .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use igui_core::ViewportSize;
+
+    #[test]
+    fn main_layout_has_header_preview_inspector_and_status() {
+        let theme = compact_theme(Mode::Dark);
+        let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+        let (mut tree, mut built) = build_ui(theme, &shared, ScrollViewState::new());
+        let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
+        igui_ui::layout(&mut tree, viewport);
+        tree.update();
+        if built.scroll.sync(&mut tree) {
+            igui_ui::layout(&mut tree, viewport);
+        }
+        let preview = tree
+            .data::<Control>(built.preview_slot.get().expect("preview mounted"))
+            .unwrap()
+            .data
+            .rect;
+        assert_eq!(
+            preview.size.width,
+            1280.0 - INSPECTOR_W,
+            "preview takes viewport minus the inspector"
+        );
+        assert_eq!(preview.left(), 0.0);
+        assert!(
+            preview.top() > 30.0,
+            "preview starts below the header, got {:?}",
+            preview
+        );
+        assert!(
+            preview.size.height > 500.0,
+            "preview fills most of the window"
+        );
+        let status = tree
+            .data::<Control>(built.status_slot.get().expect("status mounted"))
+            .unwrap()
+            .data
+            .rect;
+        assert!(
+            status.top() > preview.bottom(),
+            "status sits below the preview"
+        );
+        assert!(
+            built.bindings.len() >= 2,
+            "background color inputs are bound"
+        );
+        // Clicking the preview area must fall through the UI so the editor can
+        // select/drag layers there.
+        let center = preview.center();
+        let event = InputEvent::PointerDown {
+            position: center,
+            button: igui_core::PointerButton::Left,
+        };
+        assert_eq!(
+            igui_ui::route_input(&mut tree, &event),
+            igui_core::EventResult::Ignored,
+            "preview area passes pointer input through to the editor"
+        );
+    }
+
+    #[test]
+    fn shared_actions_mutate_the_project() {
+        let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+        let before = normalize_background_shader(
+            &shared
+                .borrow()
+                .project
+                .background_layer()
+                .unwrap()
+                .shader_path,
+        );
+        shift_bg_shader(&shared, 1);
+        let after = normalize_background_shader(
+            &shared
+                .borrow()
+                .project
+                .background_layer()
+                .unwrap()
+                .shader_path,
+        );
+        assert_ne!(before, after);
+        assert!(shared.borrow().ui_dirty);
+        // canvas cycling
+        let w0 = shared.borrow().project.canvas.width;
+        shift_canvas(&shared, w0, 2160, 1);
+        assert_ne!(shared.borrow().project.canvas.width, w0);
+        // text target application
+        let mut s = Shared::new(Project::showcase());
+        assert!(apply_text_target(
+            &mut s,
+            &TextTarget::BgColorA(0),
+            "#ff0000"
+        ));
+        assert_eq!(s.project.layers[0].color_a.to_hex(), "#ff0000ff");
+        assert!(!apply_text_target(
+            &mut s,
+            &TextTarget::BgColorA(0),
+            "not-a-color"
+        ));
+        // Picker state follows hex edits and applies colours to the project.
+        s.picker = Some(PickerState {
+            target: ColorTarget::BgA(0),
+            hsva: Hsva::from_color(ic_from_wc(s.project.layers[0].color_a)),
+        });
+        let _ = apply_text_target(&mut s, &TextTarget::BgColorA(0), "#00ff00");
+        let picker = s.picker.as_ref().unwrap();
+        assert!(
+            (picker.hsva.h - 120.0).abs() < 1.0,
+            "hex edit updates picker hue: {}",
+            picker.hsva.h
+        );
+        assert!(apply_color_target(
+            &mut s.project,
+            &ColorTarget::BgB(0),
+            WColor::from_hex("#3366cc").unwrap()
+        ));
+        assert_eq!(s.project.layers[0].color_b.to_hex(), "#3366ccff");
+    }
+
+    #[test]
+    fn layer_context_actions_reorder_duplicate_and_delete() {
+        let theme = compact_theme(Mode::Dark);
+        let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+        // [bg, title(1), subtitle(2)]
+        let n = shared.borrow().project.layers.len();
+        assert_eq!(n, 3);
+        apply_layer_action(&shared, LayerAction::BringForward, 1);
+        assert_eq!(shared.borrow().selected, 2);
+        assert!(shared.borrow().project.layers[2]
+            .text
+            .starts_with("WALLPAPER"));
+        apply_layer_action(&shared, LayerAction::SendBackward, 2);
+        assert!(shared.borrow().project.layers[1]
+            .text
+            .starts_with("WALLPAPER"));
+        apply_layer_action(&shared, LayerAction::SendToBack, 1);
+        assert_eq!(shared.borrow().selected, 1, "background stays at index 0");
+        assert!(shared.borrow().project.layers[1]
+            .text
+            .starts_with("WALLPAPER"));
+        apply_layer_action(&shared, LayerAction::BringToFront, 1);
+        assert_eq!(
+            shared.borrow().selected,
+            shared.borrow().project.layers.len() - 1
+        );
+        // Duplicate
+        let before = shared.borrow().project.layers.len();
+        apply_layer_action(&shared, LayerAction::Duplicate, 1);
+        assert_eq!(shared.borrow().project.layers.len(), before + 1);
+        // Delete
+        apply_layer_action(&shared, LayerAction::Delete, 1);
+        assert_eq!(shared.borrow().project.layers.len(), before);
+        // Background refuses every action
+        let before = shared.borrow().project.layers.len();
+        apply_layer_action(&shared, LayerAction::Delete, 0);
+        apply_layer_action(&shared, LayerAction::BringForward, 0);
+        assert_eq!(shared.borrow().project.layers.len(), before);
+        assert!(shared.borrow().project.layers[0].is_background());
+
+        // Right-clicking a layer row records a context-menu request.
+        let (mut tree, mut built) = build_ui(theme, &shared, ScrollViewState::new());
+        let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
+        igui_ui::layout(&mut tree, viewport);
+        tree.update();
+        if built.scroll.sync(&mut tree) {
+            igui_ui::layout(&mut tree, viewport);
+        }
+        let mut row_rect = None;
+        for id in tree.iter().collect::<Vec<_>>() {
+            if let Some(c) = tree.data::<Control>(id) {
+                if c.content
+                    .as_ref()
+                    .and_then(|content| content.as_text())
+                    .map(|t| t.starts_with("Text · "))
+                    .unwrap_or(false)
+                {
+                    row_rect = Some(c.data.rect);
+                    break;
+                }
+            }
+        }
+        let rect = row_rect.expect("a text layer row exists");
+        let _ = igui_ui::route_input(
+            &mut tree,
+            &InputEvent::PointerDown {
+                position: rect.center(),
+                button: igui_core::PointerButton::Right,
+            },
+        );
+        assert!(
+            shared.borrow().context_menu.is_some(),
+            "right click requests a context menu"
+        );
+        let _ = built;
+    }
+
+    #[test]
+    fn header_buttons_wire_requests() {
+        let theme = compact_theme(Mode::Dark);
+        let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+        let (mut tree, mut built) = build_ui(theme, &shared, ScrollViewState::new());
+        let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
+        igui_ui::layout(&mut tree, viewport);
+        tree.update();
+        if built.scroll.sync(&mut tree) {
+            igui_ui::layout(&mut tree, viewport);
+        }
+        fn find_text(tree: &SceneTree, text: &str) -> Option<Rect> {
+            for id in tree.iter().collect::<Vec<_>>() {
+                if let Some(c) = tree.data::<Control>(id) {
+                    if c.content.as_ref().and_then(|content| content.as_text()) == Some(text) {
+                        return Some(c.data.rect);
+                    }
+                }
+            }
+            None
+        }
+        for (label, expect) in [("Wallpaper", "set"), ("PNG", "export"), ("Open", "open")] {
+            let rect =
+                find_text(&tree, label).unwrap_or_else(|| panic!("button label {label} found"));
+            let center = rect.center();
+            let _ = igui_ui::route_input(
+                &mut tree,
+                &InputEvent::PointerDown {
+                    position: center,
+                    button: igui_core::PointerButton::Left,
+                },
+            );
+            let _ = igui_ui::route_input(
+                &mut tree,
+                &InputEvent::PointerUp {
+                    position: center,
+                    button: igui_core::PointerButton::Left,
+                },
+            );
+            let pending = shared.borrow_mut().pending.take();
+            let ok = match expect {
+                "set" => matches!(pending, Some(Request::SetWallpaper)),
+                "export" => matches!(pending, Some(Request::Export(true))),
+                "open" => matches!(pending, Some(Request::Open)),
+                _ => false,
+            };
+            assert!(ok, "clicking {label} issued the expected request");
+        }
+    }
+
+    #[test]
+    fn device_guide_keeps_canvas_and_computes_cover_region() {
+        let mut s = Shared::new(Project::showcase());
+        s.project.canvas.width = 3840;
+        s.project.canvas.height = 2160;
+        s.guide.preset = "custom".into();
+        s.guide.custom_w = 2560;
+        s.guide.custom_h = 1600;
+        s.guide.fit_canvas = true;
+        let (name, dw, dh, r) = guide_rect_norm(&s.project, &s.guide).unwrap();
+        assert_eq!(name, "Custom");
+        assert_eq!((dw, dh), (2560, 1600));
+        // 16:10 contained in 16:9: full height, centered horizontally.
+        assert!((r.size.height - 1.0).abs() < 1e-5);
+        assert!((r.size.width - 0.9).abs() < 1e-5);
+        assert!((r.origin.x - 0.05).abs() < 1e-5);
+        assert_eq!(
+            s.project.canvas.width, 3840,
+            "guide never mutates the canvas"
+        );
+        // Fit off: 1:1 device pixels centered in the canvas.
+        s.guide.fit_canvas = false;
+        let (_, _, _, r) = guide_rect_norm(&s.project, &s.guide).unwrap();
+        assert!((r.size.width - 2560.0 / 3840.0).abs() < 1e-5);
+        assert!((r.origin.x - (0.5 - 2560.0 / 7680.0)).abs() < 1e-5);
+        // Editing guide width switches to Custom.
+        let mut ch = Shared::new(Project::showcase());
+        ch.guide.preset = "16:9".into();
+        assert!(apply_text_target(&mut ch, &TextTarget::GuideW, "2560"));
+        assert_eq!(ch.guide.preset, "custom");
+        assert_eq!(ch.guide.custom_w, 2560);
+    }
+}

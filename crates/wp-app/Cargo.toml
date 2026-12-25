@@ -1,0 +1,29 @@
+[package]
+name = "wp_app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wallpaper-studio"
+path = "src/main.rs"
+
+[dependencies]
+wp_core.workspace = true
+wp_assets.workspace = true
+wp_render.workspace = true
+wp_platform.workspace = true
+
+igui_core.workspace = true
+igui_scene.workspace = true
+igui_ui.workspace = true
+igui_render.workspace = true
+igui_theme.workspace = true
+igui_components.workspace = true
+igui_svg.workspace = true
+igui_app.workspace = true
+igui_winit.workspace = true
+igui_backend_wgpu.workspace = true
+
+rfd.workspace = true
+serde_json.workspace = true

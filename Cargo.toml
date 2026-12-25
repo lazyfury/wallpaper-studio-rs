@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wp-core",
+    "crates/wp-assets",
+    "crates/wp-render",
+    "crates/wp-platform",
+    "crates/wp-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+resvg = "0.45"
+fontdb = "0.23"
+rfd = "0.15"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+
+wp_core = { path = "crates/wp-core" }
+wp_assets = { path = "crates/wp-assets" }
+wp_render = { path = "crates/wp-render" }
+wp_platform = { path = "crates/wp-platform" }
+
+# igui (pinned to the tested commit)
+igui_core = { git = "https://github.com/lazyfury/igui", rev = "ff149c8bb2c87e632f64d391209e10b38aa18e12" }
+igui_scene = { git = "https://github.com/lazyfury/igui", rev = "ff149c8bb2c87e632f64d391209e10b38aa18e12" }
+igui_ui = { git = "https://github.com/lazyfury/igui", rev = "ff149c8bb2c87e632f64d391209e10b38aa18e12" }
+igui_render = { git = "https://github.com/lazyfury/igui", rev = "ff149c8bb2c87e632f64d391209e10b38aa18e12" }
+igui_theme = { git = "https://github.com/lazyfury/igui", rev = "ff149c8bb2c87e632f64d391209e10b38aa18e12" }
+igui_components = { git = "https://github.com/lazyfury/igui", rev = "ff149c8bb2c87e632f64d391209e10b38aa18e12" }
+igui_svg = { git = "https://github.com/lazyfury/igui", rev = "ff149c8bb2c87e632f64d391209e10b38aa18e12" }
+igui_app = { git = "https://github.com/lazyfury/igui", rev = "ff149c8bb2c87e632f64d391209e10b38aa18e12" }
+igui_winit = { git = "https://github.com/lazyfury/igui", rev = "ff149c8bb2c87e632f64d391209e10b38aa18e12" }
+igui_backend_wgpu = { git = "https://github.com/lazyfury/igui", rev = "ff149c8bb2c87e632f64d391209e10b38aa18e12" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
