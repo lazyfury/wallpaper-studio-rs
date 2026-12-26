@@ -50,15 +50,12 @@ pub fn background_globals(
     let p = |name: &str| layer_param_f32(layer, def, name);
     // Per-shader extra params in v2 slots (see shaders.wgsl header):
     //   dots: v2[2]=dot_ratio      stripes: v2[2]=stripe_ratio
-    //   conic: v2[0]=repeat
     //   waves: v2[0]=amplitude     v2[1]=frequency
     //   grid: v2[0]=line_ratio     v2[1]=major_every   v2[2]=major_ratio
-    //   starfield: v2[0]=density   v2[1]=twinkle       v2[2]=seed
     let mut v2 = [0.0f32; 4];
     match shader {
         "dots" => v2[2] = p("dot_ratio"),
         "stripes" => v2[2] = p("stripe_ratio"),
-        "conic_gradient" => v2[0] = p("repeat"),
         "waves" => {
             v2[0] = p("amplitude");
             v2[1] = p("frequency");
@@ -67,11 +64,6 @@ pub fn background_globals(
             v2[0] = p("line_ratio");
             v2[1] = p("major_every");
             v2[2] = p("major_ratio");
-        }
-        "starfield" => {
-            v2[0] = p("density");
-            v2[1] = p("twinkle");
-            v2[2] = p("seed");
         }
         _ => {}
     }
@@ -564,12 +556,6 @@ mod tests {
 
     #[test]
     fn new_background_shaders_pack_their_extra_params() {
-        let mut c = bg("conic_gradient");
-        c.set_f32_param("repeat", 3.0);
-        let g = background_globals(&c, "conic_gradient", 10, 10, None);
-        assert_eq!(g.v2[0], 3.0);
-        assert_eq!(g.v0[0], c.angle, "layer angle is always v0.x");
-
         let mut w = bg("waves");
         w.set_f32_param("scale", 3.0);
         w.set_f32_param("amplitude", 0.8);
@@ -587,17 +573,6 @@ mod tests {
         let g = background_globals(&gr, "grid", 10, 10, None);
         assert_eq!(g.v0[1], 20.0);
         assert_eq!(g.v2, [0.1, 5.0, 2.5, 0.0]);
-
-        let mut st = bg("starfield");
-        st.set_f32_param("density", 0.5);
-        st.set_f32_param("twinkle", 0.9);
-        st.set_f32_param("seed", 42.0);
-        st.set_f32_param("time", 1.5);
-        let g = background_globals(&st, "starfield", 10, 10, None);
-        assert_eq!(g.v2, [0.5, 0.9, 42.0, 0.0]);
-        assert_eq!(g.v0[2], 1.5);
-        let g = background_globals(&st, "starfield", 10, 10, Some(4.0));
-        assert_eq!(g.v0[2], 4.0, "starfield respects preview time override");
     }
 
     #[test]

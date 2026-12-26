@@ -259,8 +259,10 @@ fn main() {
         }
         Some("-h") | Some("--help") => usage(),
         _ => {
-            // Launch the editor; optional --project <path>.
+            // Launch the editor; optional --project <path> opens it directly
+            // (otherwise start on the Home preset gallery).
             let mut project = wp_core::Project::showcase();
+            let mut opened_project = false;
             let mut i = 0;
             while i < args.len() {
                 if args[i] == "--project" {
@@ -275,6 +277,7 @@ fn main() {
                         Ok(mut p) => {
                             wp_assets::refresh_device_info_layers(&mut p);
                             project = p;
+                            opened_project = true;
                         }
                         Err(e) => {
                             eprintln!("warning: {e}");
@@ -285,7 +288,7 @@ fn main() {
                     i += 1;
                 }
             }
-            gui::run(project);
+            gui::run(project, !opened_project);
         }
     }
 }

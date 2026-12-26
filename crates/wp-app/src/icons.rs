@@ -32,6 +32,10 @@ icon!(
     r##"<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 17l.6 1.6L21 19l-1.4.4L19 21l-.6-1.6L17 19l1.4-.4z"/>"##
 );
 icon!(
+    SHUFFLE,
+    r##"<path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/>"##
+);
+icon!(
     MOON,
     r##"<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>"##
 );
@@ -85,6 +89,10 @@ icon!(
 );
 icon!(CHEVRON_LEFT, r##"<path d="m15 18-6-6 6-6"/>"##);
 icon!(CHEVRON_RIGHT, r##"<path d="m9 18 6-6-6-6"/>"##);
+icon!(
+    HOME,
+    r##"<path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>"##
+);
 icon!(
     FRAME,
     r##"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 3v18"/>"##

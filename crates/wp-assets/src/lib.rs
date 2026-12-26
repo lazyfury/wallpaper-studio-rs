@@ -107,6 +107,14 @@ pub fn rasterize_svg_bytes(svg: &str, _mime: &str) -> Result<RasterImage, String
     rasterize_svg(svg, 4.0)
 }
 
+/// Loads a PNG/JPEG/WebP image from disk as straight-alpha RGBA8.
+pub fn load_image_rgba(path: &std::path::Path) -> Result<RasterImage, String> {
+    let img = image::open(path).map_err(|e| format!("load {}: {e}", path.display()))?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(RasterImage::new(width, height, rgba.into_raw()))
+}
+
 // ---------------------------------------------------------------------------
 // Text
 // ---------------------------------------------------------------------------
@@ -581,6 +589,19 @@ mod tests {
             b.height
         );
         assert!(b.warnings.is_empty());
+    }
+
+    #[test]
+    fn load_image_rgba_round_trips_a_png() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("wp-assets-test-{}.png", std::process::id()));
+        let img = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 128]).unwrap();
+        img.save(&path).unwrap();
+        let loaded = load_image_rgba(&path).expect("loads png");
+        assert_eq!((loaded.width, loaded.height), (2, 1));
+        assert_eq!(&loaded.rgba[0..4], &[255, 0, 0, 255]);
+        let _ = std::fs::remove_file(&path);
+        assert!(load_image_rgba(std::path::Path::new("/nonexistent/nope.png")).is_err());
     }
 
     #[test]

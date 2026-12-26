@@ -5,6 +5,7 @@ pub mod color;
 pub mod device_info;
 pub mod presets;
 pub mod project;
+pub mod random;
 pub mod shaders;
 
 pub use color::Color;

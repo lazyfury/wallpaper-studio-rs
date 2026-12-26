@@ -1,0 +1,135 @@
+{
+  "version": 2,
+  "canvas": {
+    "width": 3840,
+    "height": 2160
+  },
+  "global_shader": "res://shaders/post_processing.gdshader",
+  "global_shader_params": {},
+  "effects": [
+    {
+      "type": "grain",
+      "params": {
+        "amount": 0.06,
+        "enabled": true,
+        "scale": 4.0
+      }
+    },
+    {
+      "type": "vignette",
+      "params": {
+        "amount": 0.35,
+        "enabled": true,
+        "softness": 0.55
+      }
+    }
+  ],
+  "layers": [
+    {
+      "type": "background",
+      "texture_path": "",
+      "svg_source": "",
+      "position": {
+        "x": 0.5,
+        "y": 0.5
+      },
+      "scale": {
+        "x": 1.0,
+        "y": 1.0
+      },
+      "rotation": 0.0,
+      "opacity": 1.0,
+      "anchor": {
+        "x": 0.5,
+        "y": 0.5
+      },
+      "fit_mode": "custom",
+      "text": "",
+      "font_path": "",
+      "font_size": 64,
+      "color": "#ffffffff",
+      "h_align": "left",
+      "baseline": false,
+      "device_info": false,
+      "shader_path": "res://shaders/dots.gdshader",
+      "shader_params": {
+        "dot_ratio": 0.8199999928474426,
+        "scale": 3.0
+      },
+      "bg_type": "linear_gradient",
+      "color_a": "#131313ff",
+      "color_b": "#4f564fff",
+      "angle": 0.83775806
+    },
+    {
+      "type": "text",
+      "texture_path": "",
+      "svg_source": "",
+      "position": {
+        "x": 0.5,
+        "y": 0.41
+      },
+      "scale": {
+        "x": 1.0,
+        "y": 1.0
+      },
+      "rotation": 0.0,
+      "opacity": 1.0,
+      "anchor": {
+        "x": 0.5,
+        "y": 0.5
+      },
+      "fit_mode": "custom",
+      "text": "WALLPAPER\nSTUDIO",
+      "font_path": "",
+      "font_size": 230,
+      "color": "#ffffffff",
+      "h_align": "center",
+      "baseline": false,
+      "device_info": false,
+      "shader_path": "res://shaders/text_gradient_fill.gdshader",
+      "shader_params": {
+        "angle": 1.5708,
+        "color_a": "#ffffffff",
+        "color_b": "#8ef0dcff"
+      },
+      "bg_type": "linear_gradient",
+      "color_a": "#111111ff",
+      "color_b": "#252525ff",
+      "angle": 0.0
+    },
+    {
+      "type": "text",
+      "texture_path": "",
+      "svg_source": "",
+      "position": {
+        "x": 0.5,
+        "y": 0.62
+      },
+      "scale": {
+        "x": 1.0,
+        "y": 1.0
+      },
+      "rotation": 0.0,
+      "opacity": 0.88,
+      "anchor": {
+        "x": 0.5,
+        "y": 0.5
+      },
+      "fit_mode": "custom",
+      "text": "PROCEDURAL  ·  SHADER  ·  HIGH-RES",
+      "font_path": "",
+      "font_size": 46,
+      "color": "#a9c4d4ff",
+      "h_align": "center",
+      "baseline": false,
+      "device_info": false,
+      "shader_path": "",
+      "shader_params": {},
+      "bg_type": "linear_gradient",
+      "color_a": "#111111ff",
+      "color_b": "#252525ff",
+      "angle": 0.0
+    }
+  ]
+}

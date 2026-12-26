@@ -46,14 +46,6 @@ fn nebula_project() -> Project {
     p
 }
 
-fn starfield_project() -> Project {
-    let mut p = Project::showcase();
-    if let Some(bg) = p.background_layer_mut() {
-        bg.shader_path = "res://shaders/starfield.gdshader".into();
-    }
-    p
-}
-
 fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
@@ -82,15 +74,6 @@ fn scenarios() -> Vec<Scenario> {
             budget_ms: 30.0,
             goal_ms: 8.0,
             iters: 7,
-        },
-        Scenario {
-            name: "starfield preview",
-            project: starfield_project(),
-            width: 1752,
-            height: 986,
-            budget_ms: 8.0,
-            goal_ms: 3.0,
-            iters: 15,
         },
         Scenario {
             name: "nebula preview",

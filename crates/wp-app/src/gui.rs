@@ -7,17 +7,17 @@ use std::time::Instant;
 use igui_app::{App, AppConfig, AppLogic, EventContext, FrameContext, InitContext};
 use igui_backend_wgpu::FontConfig;
 use igui_components::{
-    Button, Checkbox, Column, Component, Divider, Flex, Menu, MenuItem, NodeRef, Overlays, Panel,
-    Row, ScrollView, ScrollViewState, Text, TextArea, TextInput,
+    Button, Card, Checkbox, Column, Component, Divider, Flex, Grid, Menu, MenuItem, NodeRef,
+    Overlays, Panel, Row, ScrollView, ScrollViewState, Text, TextArea, TextInput,
 };
 use igui_core::{
-    Color as IColor, Edges, EventResult, InputEvent, Key, Modifiers, PointerButton, Rect, Size,
-    Vec2,
+    Color as IColor, Cursor, Edges, EventResult, InputEvent, Key, Modifiers, PointerButton, Rect,
+    Size, Vec2,
 };
 use igui_render::{Paint, PaintContext, TextAlign, TextureId};
 use igui_scene::{SceneChild, SceneTree};
 use igui_theme::{compact_theme, ControlSize, Mode, Theme, Tone};
-use igui_ui::{Align, Clipboard, Control, Justify, MouseFilter, SizeBasis, TextMeasurer};
+use igui_ui::{Align, Clipboard, Control, Justify, MouseFilter, SizeBasis, TextMeasurer, Track};
 use igui_winit::{
     ClipboardPlugin, GpuConfig, ImePlugin, KeyboardPlugin, PointerPlugin, SharedBackend,
     SharedWindowState, TextMeasurePlugin, TitlebarMode, WgpuPlugin, WindowConfig, WinitPlugin,
@@ -34,6 +34,14 @@ use crate::icons;
 use crate::widgets::{ColorPicker, ColorSwatch, Hsva, IconButton, Slider, SvgIcon};
 
 const PREVIEW_TEX: TextureId = TextureId::new(1);
+/// Gallery thumbnails use TextureIds 100..100+library_len.
+const GALLERY_TEX_BASE: u32 = 100;
+/// 16:9 export-mode thumbnails (960x540 covers a ~406pt card at 2x DPR).
+const GALLERY_W: u32 = 960;
+const GALLERY_H: u32 = 540;
+/// Bump when thumbnail rendering changes so cached PNGs are regenerated.
+const GALLERY_CACHE_VERSION: u32 = 1;
+const HOME_THUMB_HEIGHT: f32 = 190.0;
 const INSPECTOR_W: f32 = 344.0;
 /// Low-resolution pass used while editing heavy shaders (nebula) and during
 /// playback so switching/first paint feels instant.
@@ -46,7 +54,10 @@ const REFINE_DELAY_MS: u64 = 110;
 #[derive(Clone, Debug)]
 enum Request {
     Preset(&'static str),
+    Random,
+    New,
     Open,
+    Home,
     Save,
     Export(bool), // true = PNG, false = JPG
     SetWallpaper,
@@ -348,6 +359,12 @@ struct TextBinding {
     target: TextTarget,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Home,
+    Editor,
+}
+
 struct BuiltUi {
     scroll: ScrollViewState,
     preview_slot: NodeRef,
@@ -370,10 +387,20 @@ pub struct StudioApp {
     overlays: Overlays,
     modifiers: Modifiers,
     preview_buffer: Vec<u8>,
+    page: Page,
+    editor_scroll: ScrollViewState,
+    home_scroll: ScrollViewState,
+    thumbnails_uploaded: bool,
 }
 
 impl StudioApp {
+    /// App instance starting on the Home gallery page (used by tests).
+    #[cfg(test)]
     pub fn new(project: Project) -> Self {
+        Self::new_with_page(project, Page::Home)
+    }
+
+    fn new_with_page(project: Project, page: Page) -> Self {
         let theme = compact_theme(Mode::Dark);
         Self {
             theme,
@@ -390,6 +417,10 @@ impl StudioApp {
             overlays: Overlays::new(theme),
             modifiers: Modifiers::NONE,
             preview_buffer: Vec::new(),
+            page,
+            editor_scroll: ScrollViewState::new(),
+            home_scroll: ScrollViewState::new(),
+            thumbnails_uploaded: false,
         }
     }
 }
@@ -1051,6 +1082,16 @@ fn effect_set(project: &mut Project, kind: &str, key: &str, value: f32) {
     project.effects.push(effect);
 }
 
+/// Default filename for "Save": includes the background shader type so saved
+/// presets are easy to tell apart and reuse as Random baselines.
+fn default_save_filename(project: &Project) -> String {
+    let shader = project
+        .background_layer()
+        .map(|b| normalize_background_shader(&b.shader_path))
+        .unwrap_or("gradient");
+    format!("wallpaper-{shader}.json")
+}
+
 fn file_name(path: &str) -> String {
     let p = path.trim();
     if p.is_empty() {
@@ -1113,6 +1154,191 @@ fn grid3x3(
 // UI construction
 // ---------------------------------------------------------------------------
 
+/// Cache directory for gallery thumbnails exported as PNG.
+fn gallery_cache_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join("Wallpaper Studio")
+            .join("gallery"),
+    )
+}
+
+/// Cache filename for a library preset's exported thumbnail. Includes a hash of
+/// the preset source + render settings so edits/releases regenerate it.
+fn gallery_thumb_filename(id: &str, source: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    GALLERY_CACHE_VERSION.hash(&mut h);
+    GALLERY_W.hash(&mut h);
+    GALLERY_H.hash(&mut h);
+    source.hash(&mut h);
+    format!("{id}-{:016x}.png", h.finish())
+}
+
+/// Crops the 16:9 gallery thumbnail to cover `rect_w` × `rect_h` (texture
+/// pixel source rect for `draw_image`).
+fn gallery_cover_source(rect_w: f32, rect_h: f32) -> Option<Rect> {
+    if rect_w <= 1.0 || rect_h <= 1.0 {
+        return None;
+    }
+    let target_aspect = rect_w / rect_h;
+    let tex_w = GALLERY_W as f32;
+    let tex_h = GALLERY_H as f32;
+    let tex_aspect = tex_w / tex_h;
+    if target_aspect > tex_aspect {
+        let h = tex_w / target_aspect;
+        Some(Rect::from_min_size(
+            Vec2::new(0.0, (tex_h - h) * 0.5),
+            Size::new(tex_w, h),
+        ))
+    } else {
+        let w = tex_h * target_aspect;
+        Some(Rect::from_min_size(
+            Vec2::new((tex_w - w) * 0.5, 0.0),
+            Size::new(w, tex_h),
+        ))
+    }
+}
+
+/// Home page: preset gallery built from the bundled shader library
+/// (`presets/library/*.json`). Clicking a card opens that preset in the editor.
+fn build_home_ui(
+    theme: &'static dyn Theme,
+    shared: &Rc<RefCell<Shared>>,
+    scroll_state: ScrollViewState,
+) -> (SceneTree, BuiltUi) {
+    // ---- top bar ----
+    let mut buttons: Vec<IconButton> = Vec::new();
+    let sh = shared.clone();
+    buttons.push(
+        IconButton::new(theme, icons::PLUS, Some("New")).on_click(move |_, _| {
+            sh.borrow_mut().pending = Some(Request::New);
+        }),
+    );
+    let sh = shared.clone();
+    buttons.push(
+        IconButton::new(theme, icons::SHUFFLE, Some("Random")).on_click(move |_, _| {
+            sh.borrow_mut().pending = Some(Request::Random);
+        }),
+    );
+    let sh = shared.clone();
+    buttons.push(
+        IconButton::new(theme, icons::FOLDER, Some("Open")).on_click(move |_, _| {
+            sh.borrow_mut().pending = Some(Request::Open);
+        }),
+    );
+    let top = Row::new()
+        .justify(Justify::SpaceBetween)
+        .align(Align::Center)
+        .gap(4.0)
+        .padding(Edges::new(12.0, 6.0, 12.0, 6.0))
+        .background(theme.palette().surface_raised)
+        .child(
+            Row::new()
+                .gap(6.0)
+                .align(Align::Center)
+                .child(
+                    SvgIcon::new(theme, icons::LOGO)
+                        .size(16.0)
+                        .color(theme.palette().accent),
+                )
+                .child(Text::subheading("Wallpaper Studio", theme))
+                .child(Text::caption("Shader Library", theme).tone(Tone::Muted)),
+        )
+        .child(Row::new().gap(4.0).align(Align::Center).children(buttons));
+
+    // ---- gallery grid ----
+    let presets = wp_core::presets::library_presets();
+    let mut grid = Grid::new(vec![Track::Fr(1.0); 3])
+        .gap(14.0)
+        .padding(Edges::all(16.0));
+    for (idx, preset) in presets.iter().enumerate() {
+        let tex = TextureId::new(GALLERY_TEX_BASE + idx as u32);
+        let project = wp_core::presets::load_named(preset.id).ok();
+        let shader_label = project
+            .as_ref()
+            .and_then(|p| p.background_layer())
+            .map(|b| {
+                background_def(normalize_background_shader(&b.shader_path))
+                    .label
+                    .to_string()
+            })
+            .unwrap_or_else(|| "Preset".into());
+        let layer_count = project.as_ref().map(|p| p.layers.len()).unwrap_or(0);
+        let meta = format!(
+            "{shader_label} · {layer_count} layer{}",
+            if layer_count == 1 { "" } else { "s" }
+        );
+        let id = preset.id;
+        let sh = shared.clone();
+        let card = Card::new(theme)
+            .padding(Edges::all(8.0))
+            .gap(6.0)
+            .cursor(Cursor::Pointer)
+            .on_click(move |_, _| {
+                sh.borrow_mut().pending = Some(Request::Preset(id));
+            })
+            .child(
+                Panel::new()
+                    .color(IColor::from_rgba8(0x0c, 0x0e, 0x12, 0xff))
+                    .border(None)
+                    .mouse_filter(MouseFilter::Ignore)
+                    .min_size(0.0, HOME_THUMB_HEIGHT)
+                    .foreground(move |paint, rect, _state| {
+                        if let Some(src) = gallery_cover_source(rect.size.width, rect.size.height) {
+                            paint.save();
+                            paint.clip_rect(rect);
+                            paint.draw_image(tex, rect, Some(src), Paint::solid(IColor::WHITE));
+                            paint.restore();
+                        }
+                    }),
+            )
+            .child(Text::small(preset.label, theme).max_lines(1).ellipsis(true))
+            .child(Text::caption(meta, theme).tone(Tone::Muted).max_lines(1));
+        grid = grid.child(card);
+    }
+
+    let scroll = ScrollView::with_state(theme, scroll_state)
+        .child(grid)
+        .grow(1.0);
+    let scroll_handle = scroll.state();
+
+    let hint = Text::caption(
+        "Pick a preset to open it in the editor — or start from New / Random.",
+        theme,
+    )
+    .tone(Tone::Muted);
+    let inner = Column::new()
+        .gap(0.0)
+        .padding(Edges::ZERO)
+        .mouse_filter(MouseFilter::Ignore)
+        .child(top)
+        .child(
+            Row::new()
+                .padding(Edges::new(16.0, 10.0, 16.0, 0.0))
+                .child(hint),
+        )
+        .child(scroll);
+    let root = Panel::new()
+        .color(theme.palette().background)
+        .border(None)
+        .mouse_filter(MouseFilter::Ignore)
+        .child(inner);
+    let tree = root.into_tree();
+    (
+        tree,
+        BuiltUi {
+            scroll: scroll_handle,
+            preview_slot: NodeRef::new(),
+            status_slot: NodeRef::new(),
+            bindings: Vec::new(),
+        },
+    )
+}
+
 fn build_ui(
     theme: &'static dyn Theme,
     shared: &Rc<RefCell<Shared>>,
@@ -1129,8 +1355,25 @@ fn build_ui(
 
     // ---- header ----
     let mut header_buttons: Vec<IconButton> = Vec::new();
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(theme, icons::HOME, None).on_click(move |_, _| {
+            sh.borrow_mut().pending = Some(Request::Home);
+        }),
+    );
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(theme, icons::PLUS, Some("New")).on_click(move |_, _| {
+            sh.borrow_mut().pending = Some(Request::New);
+        }),
+    );
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(theme, icons::SHUFFLE, Some("Random")).on_click(move |_, _| {
+            sh.borrow_mut().pending = Some(Request::Random);
+        }),
+    );
     for (label, icon, preset) in [
-        ("Demo", icons::SPARKLES, "showcase"),
         ("Dark", icons::MOON, "minimal_dark"),
         ("Light", icons::SUN, "minimal_light"),
     ] {
@@ -2435,17 +2678,16 @@ impl StudioApp {
         measurer: Option<Rc<dyn TextMeasurer>>,
         clipboard: Option<Rc<RefCell<dyn Clipboard>>>,
     ) {
-        let scroll_state = self
-            .built
-            .as_ref()
-            .map(|b| b.scroll.clone())
-            .unwrap_or_default();
-        let prev_offset = self
-            .built
-            .as_ref()
-            .map(|b| b.scroll.offset())
-            .unwrap_or(0.0);
-        let (mut tree, mut built) = build_ui(self.theme, &self.shared, scroll_state);
+        let (scroll_state, prev_offset) = if self.page == Page::Home {
+            (self.home_scroll.clone(), self.home_scroll.offset())
+        } else {
+            (self.editor_scroll.clone(), self.editor_scroll.offset())
+        };
+        let (mut tree, mut built) = if self.page == Page::Home {
+            build_home_ui(self.theme, &self.shared, scroll_state)
+        } else {
+            build_ui(self.theme, &self.shared, scroll_state)
+        };
         if let Some(m) = measurer {
             igui_ui::set_text_measurer(&mut tree, m.clone());
             self.overlays.set_text_measurer(m);
@@ -2475,17 +2717,68 @@ impl StudioApp {
             Request::Preset(name) => match wp_core::presets::load_named(name) {
                 Ok(mut p) => {
                     wp_assets::refresh_device_info_layers(&mut p);
+                    let label = wp_core::presets::library_presets()
+                        .iter()
+                        .find(|entry| entry.id == name)
+                        .map(|entry| entry.label)
+                        .unwrap_or(name);
+                    self.page = Page::Editor;
                     let mut s = self.shared.borrow_mut();
                     s.project = p;
                     s.selected = 0;
                     s.playing = false;
+                    s.preview_time = 0.0;
+                    s.play_accum = 0.0;
                     s.picker = None;
                     s.ui_dirty = true;
                     s.render_dirty = true;
-                    s.status = format!("Loaded preset: {name}");
+                    s.status = format!("Loaded preset: {label}");
                 }
                 Err(e) => self.set_status(format!("Preset error: {e}")),
             },
+            Request::New => {
+                self.page = Page::Editor;
+                let mut s = self.shared.borrow_mut();
+                s.project = Project::empty();
+                s.selected = 0;
+                s.playing = false;
+                s.preview_time = 0.0;
+                s.play_accum = 0.0;
+                s.picker = None;
+                s.ui_dirty = true;
+                s.render_dirty = true;
+                s.status = "New empty project".into();
+            }
+            Request::Random => {
+                let canvas = self.shared.borrow().project.canvas.clone();
+                let project = Project::random_with_canvas(canvas);
+                let label = project
+                    .background_layer()
+                    .map(|b| background_def(normalize_background_shader(&b.shader_path)).label)
+                    .unwrap_or("Random");
+                self.page = Page::Editor;
+                let mut s = self.shared.borrow_mut();
+                s.project = project;
+                s.selected = 0;
+                s.playing = false;
+                s.preview_time = 0.0;
+                s.play_accum = 0.0;
+                s.picker = None;
+                s.ui_dirty = true;
+                s.render_dirty = true;
+                s.status = format!("Random background: {label}");
+            }
+            Request::Home => {
+                self.page = Page::Home;
+                self.refine_at = None;
+                let mut s = self.shared.borrow_mut();
+                s.playing = false;
+                s.picker = None;
+                s.drag = None;
+                s.context_menu = None;
+                s.menu_action = None;
+                s.ui_dirty = true;
+            }
             Request::Open => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Wallpaper project", &["json"])
@@ -2498,10 +2791,13 @@ impl StudioApp {
                     {
                         Ok(mut p) => {
                             wp_assets::refresh_device_info_layers(&mut p);
+                            self.page = Page::Editor;
                             let mut s = self.shared.borrow_mut();
                             s.project = p;
                             s.selected = 0;
                             s.playing = false;
+                            s.preview_time = 0.0;
+                            s.play_accum = 0.0;
                             s.picker = None;
                             s.ui_dirty = true;
                             s.render_dirty = true;
@@ -2512,9 +2808,13 @@ impl StudioApp {
                 }
             }
             Request::Save => {
+                let default_name = {
+                    let s = self.shared.borrow();
+                    default_save_filename(&s.project)
+                };
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Wallpaper project", &["json"])
-                    .set_file_name("wallpaper.json")
+                    .set_file_name(&default_name)
                     .set_title("Save wallpaper project")
                     .save_file()
                 {
@@ -2646,22 +2946,128 @@ impl StudioApp {
         }
     }
 
-    fn render_preview(&mut self, backend: Option<SharedBackend>, full_quality: bool) {
-        if self.compositor.is_none() {
-            let Some(backend) = backend.as_ref() else {
-                return;
-            };
-            let (device, queue) = {
-                let b = backend.borrow();
-                (b.device().clone(), b.queue().clone())
-            };
-            match Compositor::from_device(device, queue) {
-                Ok(c) => self.compositor = Some(c),
-                Err(e) => {
-                    self.shared.borrow_mut().status = format!("GPU init failed: {e}");
-                    return;
+    fn ensure_compositor(&mut self, backend: Option<&SharedBackend>) -> bool {
+        if self.compositor.is_some() {
+            return true;
+        }
+        let Some(backend) = backend else {
+            return false;
+        };
+        let (device, queue) = {
+            let b = backend.borrow();
+            (b.device().clone(), b.queue().clone())
+        };
+        match Compositor::from_device(device, queue) {
+            Ok(c) => {
+                self.compositor = Some(c);
+                true
+            }
+            Err(e) => {
+                self.shared.borrow_mut().status = format!("GPU init failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// Builds the Home gallery thumbnails and registers them with igui under
+    /// TextureIds `GALLERY_TEX_BASE..`.
+    ///
+    /// Thumbnails use the *export* pipeline (`Compositor::render` with
+    /// `time_override = None`, the same call/arguments as PNG export — no Play
+    /// mode, deterministic stored time). Each full-size RGBA export is saved as
+    /// PNG under `~/Library/Caches/Wallpaper Studio/gallery/` and reused on
+    /// later launches; only one RGBA buffer is held at a time.
+    fn render_gallery_thumbnails(&mut self, backend: Option<SharedBackend>) {
+        if self.thumbnails_uploaded {
+            return;
+        }
+        let Some(backend) = backend else {
+            return;
+        };
+        if !self.ensure_compositor(Some(&backend)) {
+            return;
+        }
+        let cache_dir = gallery_cache_dir();
+        if let Some(dir) = &cache_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut uploaded = 0usize;
+        let mut expected = std::collections::HashSet::new();
+        for (i, entry) in wp_core::presets::library_presets().iter().enumerate() {
+            let filename = gallery_thumb_filename(entry.id, entry.source);
+            expected.insert(filename.clone());
+            let cache_path = cache_dir.as_ref().map(|dir| dir.join(&filename));
+            let tex = TextureId::new(GALLERY_TEX_BASE + i as u32);
+
+            // Reuse an exported cache PNG when present and the right size.
+            let mut done = false;
+            if let Some(path) = &cache_path {
+                if let Ok(img) = wp_assets::load_image_rgba(path) {
+                    if img.width == GALLERY_W && img.height == GALLERY_H {
+                        let mut b = backend.borrow_mut();
+                        if b.update_texture(tex, GALLERY_W, GALLERY_H, &img.rgba)
+                            .is_ok()
+                        {
+                            uploaded += 1;
+                            done = true;
+                        }
+                    }
                 }
             }
+            if done {
+                continue;
+            }
+
+            let Ok(project) = wp_core::presets::load_named(entry.id) else {
+                continue;
+            };
+            // Export mode: identical call/arguments to the PNG/JPG export path.
+            let Ok(out) = self
+                .compositor
+                .as_mut()
+                .unwrap()
+                .render(&project, GALLERY_W, GALLERY_H, None)
+            else {
+                continue;
+            };
+            if let Some(path) = &cache_path {
+                let _ = out.save(&path.to_string_lossy());
+            }
+            let mut b = backend.borrow_mut();
+            if b.update_texture(tex, GALLERY_W, GALLERY_H, &out.rgba)
+                .is_ok()
+            {
+                uploaded += 1;
+            }
+        }
+        // Remove stale cache files for old preset hashes / render versions.
+        if let Some(dir) = &cache_dir {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|s| s.to_str()) != Some("png") {
+                        continue;
+                    }
+                    let known = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|name| expected.contains(name))
+                        .unwrap_or(false);
+                    if !known {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        self.thumbnails_uploaded = true;
+        if uploaded > 0 {
+            self.shared.borrow_mut().ui_dirty = true;
+        }
+    }
+
+    fn render_preview(&mut self, backend: Option<SharedBackend>, full_quality: bool) {
+        if !self.ensure_compositor(backend.as_ref()) {
+            return;
         }
         let (project, time, playing) = {
             let s = self.shared.borrow();
@@ -2959,22 +3365,24 @@ impl AppLogic for StudioApp {
             _ => {}
         }
         // Undo / Redo shortcuts: Cmd/Ctrl+Z, Shift+Cmd/Ctrl+Z, Ctrl+Y.
-        if let InputEvent::KeyDown {
-            key: Key::Character(ch),
-        } = event
-        {
-            let cmd = self.modifiers.meta || self.modifiers.ctrl;
-            if cmd && matches!(ch, 'z' | 'Z') {
-                if self.modifiers.shift {
-                    self.do_redo();
-                } else {
-                    self.do_undo();
+        if self.page == Page::Editor {
+            if let InputEvent::KeyDown {
+                key: Key::Character(ch),
+            } = event
+            {
+                let cmd = self.modifiers.meta || self.modifiers.ctrl;
+                if cmd && matches!(ch, 'z' | 'Z') {
+                    if self.modifiers.shift {
+                        self.do_redo();
+                    } else {
+                        self.do_undo();
+                    }
+                    return EventResult::Handled;
                 }
-                return EventResult::Handled;
-            }
-            if cmd && matches!(ch, 'y' | 'Y') {
-                self.do_redo();
-                return EventResult::Handled;
+                if cmd && matches!(ch, 'y' | 'Y') {
+                    self.do_redo();
+                    return EventResult::Handled;
+                }
             }
         }
         if self.overlays.handle_input(event).is_handled() {
@@ -2995,6 +3403,9 @@ impl AppLogic for StudioApp {
         }
         if igui_ui::route_input(&mut self.tree, event).is_handled() {
             return EventResult::Handled;
+        }
+        if self.page != Page::Editor {
+            return EventResult::Ignored;
         }
         if let InputEvent::PointerDown {
             position,
@@ -3088,7 +3499,7 @@ impl AppLogic for StudioApp {
         self.handle_requests();
 
         // 3. Playback time advance (fixed 30fps step).
-        {
+        if self.page == Page::Editor {
             let mut s = self.shared.borrow_mut();
             if s.playing {
                 let step = 1.0 / 30.0;
@@ -3140,11 +3551,18 @@ impl AppLogic for StudioApp {
             }
         }
 
-        // 6. Render preview if needed (progressive: fast first, refine when idle).
+        // 6. Render preview (Editor) or gallery thumbnails (Home).
         self.dpr = ctx
             .service::<SharedWindowState>()
             .map(|state| state.borrow().scale_factor.max(1.0) as f32)
             .unwrap_or(self.dpr);
+        if self.page == Page::Home {
+            if !self.thumbnails_uploaded {
+                let backend = ctx.service::<SharedBackend>().cloned();
+                self.render_gallery_thumbnails(backend);
+            }
+            return;
+        }
         let (playing, render_dirty) = {
             let s = self.shared.borrow();
             (s.playing, s.render_dirty)
@@ -3192,6 +3610,10 @@ impl AppLogic for StudioApp {
 
     fn paint(&mut self, ctx: &FrameContext<'_>, paint: &mut PaintContext) {
         igui_ui::paint(&self.tree, paint);
+        if self.page == Page::Home {
+            self.overlays.paint(paint);
+            return;
+        }
         let Some(area) = self.preview_area_rect() else {
             return;
         };
@@ -3339,6 +3761,9 @@ impl AppLogic for StudioApp {
     }
 
     fn needs_frame(&self) -> bool {
+        if self.page == Page::Home {
+            return !self.thumbnails_uploaded || self.shared.borrow().ui_dirty;
+        }
         if self.refine_at.is_some() || self.overlays.is_animating() {
             return true;
         }
@@ -3352,7 +3777,7 @@ impl AppLogic for StudioApp {
 }
 
 /// Header/toolbar host: launches the GUI event loop.
-pub fn run(project: Project) {
+pub fn run(project: Project, start_home: bool) {
     let size = (1280.0, 720.0);
     App::new(AppConfig {
         title: "Wallpaper Studio".into(),
@@ -3374,7 +3799,10 @@ pub fn run(project: Project) {
     .plugin(ImePlugin)
     .plugin(TextMeasurePlugin)
     .plugin(ClipboardPlugin)
-    .logic(StudioApp::new(project))
+    .logic(StudioApp::new_with_page(
+        project,
+        if start_home { Page::Home } else { Page::Editor },
+    ))
     .build()
     .run();
 }
@@ -3611,7 +4039,13 @@ mod tests {
             }
             None
         }
-        for (label, expect) in [("Wallpaper", "set"), ("PNG", "export"), ("Open", "open")] {
+        for (label, expect) in [
+            ("Wallpaper", "set"),
+            ("PNG", "export"),
+            ("Open", "open"),
+            ("Random", "random"),
+            ("New", "new"),
+        ] {
             let rect =
                 find_text(&tree, label).unwrap_or_else(|| panic!("button label {label} found"));
             let center = rect.center();
@@ -3634,6 +4068,8 @@ mod tests {
                 "set" => matches!(pending, Some(Request::SetWallpaper)),
                 "export" => matches!(pending, Some(Request::Export(true))),
                 "open" => matches!(pending, Some(Request::Open)),
+                "random" => matches!(pending, Some(Request::Random)),
+                "new" => matches!(pending, Some(Request::New)),
                 _ => false,
             };
             assert!(ok, "clicking {label} issued the expected request");
@@ -3811,6 +4247,182 @@ mod tests {
         s.sync_history(false);
         assert!(s.undo());
         assert_eq!(s.project.layers[1].text, "WALLPAPER\nSTUDIO");
+    }
+
+    #[test]
+    fn gallery_thumb_filename_is_stable_and_content_addressed() {
+        let a = gallery_thumb_filename("aurora", "{}\n");
+        let b = gallery_thumb_filename("aurora", "{}\n");
+        let c = gallery_thumb_filename("aurora", "{}\n\n");
+        let d = gallery_thumb_filename("grid", "{}\n");
+        assert_eq!(a, b);
+        assert_ne!(a, c, "source changes must change the cache key");
+        assert_ne!(a, d, "preset id is part of the filename");
+        assert!(a.starts_with("aurora-") && a.ends_with(".png"));
+    }
+
+    #[test]
+    fn gallery_cover_source_crops_to_target_aspect() {
+        // Target wider than 16:9: crop the top/bottom of the thumbnail.
+        let wide = gallery_cover_source(384.0, 180.0).unwrap();
+        assert_eq!(wide.size.width, GALLERY_W as f32);
+        assert!(wide.size.height < GALLERY_H as f32);
+        assert!((wide.origin.y - (GALLERY_H as f32 - wide.size.height) * 0.5).abs() < 1e-3);
+        // Target taller than 16:9: crop the left/right.
+        let tall = gallery_cover_source(200.0, 190.0).unwrap();
+        assert_eq!(tall.size.height, GALLERY_H as f32);
+        assert!(tall.size.width < GALLERY_W as f32);
+        assert!((tall.origin.x - (GALLERY_W as f32 - tall.size.width) * 0.5).abs() < 1e-3);
+        // Degenerate sizes are skipped.
+        assert!(gallery_cover_source(0.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn home_gallery_lists_library_presets_and_click_opens_one() {
+        let theme = compact_theme(Mode::Dark);
+        let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+        let (mut tree, mut built) = build_home_ui(theme, &shared, ScrollViewState::new());
+        let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
+        igui_ui::layout(&mut tree, viewport);
+        tree.update();
+        if built.scroll.sync(&mut tree) {
+            igui_ui::layout(&mut tree, viewport);
+            tree.update();
+        }
+        let labels: Vec<String> = wp_core::presets::library_presets()
+            .iter()
+            .map(|p| p.label.to_string())
+            .collect();
+        let mut found: std::collections::BTreeSet<String> = Default::default();
+        let mut first_card_rect: Option<Rect> = None;
+        for id in tree.iter().collect::<Vec<_>>() {
+            if let Some(c) = tree.data::<Control>(id) {
+                if let Some(text) = c.content.as_ref().and_then(|content| content.as_text()) {
+                    let text = text.to_string();
+                    if labels.contains(&text) {
+                        if text == labels[0] {
+                            first_card_rect = Some(c.data.rect);
+                        }
+                        found.insert(text);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            found.len(),
+            labels.len(),
+            "every library preset should appear in the gallery: missing {:?}",
+            labels
+                .iter()
+                .filter(|l| !found.contains(*l))
+                .collect::<Vec<_>>()
+        );
+        // The gallery is taller than the viewport and scrolls.
+        assert!(built.scroll.content_height() > viewport.logical_size().height);
+        assert!(built.scroll.max_offset() > 0.0);
+
+        // Clicking the first card queues loading its preset.
+        let rect = first_card_rect.expect("first card label");
+        let center = rect.center();
+        let down = InputEvent::PointerDown {
+            position: center,
+            button: PointerButton::Left,
+        };
+        let up = InputEvent::PointerUp {
+            position: center,
+            button: PointerButton::Left,
+        };
+        let _ = igui_ui::route_input(&mut tree, &down);
+        let _ = igui_ui::route_input(&mut tree, &up);
+        let pending = shared.borrow_mut().pending.take();
+        assert!(
+            matches!(pending, Some(Request::Preset("aurora"))),
+            "expected Aurora preset request, got {pending:?}"
+        );
+    }
+
+    #[test]
+    fn home_and_editor_pages_switch_through_requests() {
+        let mut app = StudioApp::new_with_page(Project::showcase(), Page::Home);
+        app.shared.borrow_mut().pending = Some(Request::Preset("dots-2"));
+        app.handle_requests();
+        assert_eq!(app.page, Page::Editor);
+        {
+            let s = app.shared.borrow();
+            assert_eq!(s.project.layers.len(), 1);
+            assert_eq!(
+                normalize_background_shader(&s.project.layers[0].shader_path),
+                "dots"
+            );
+            assert!(s.status.contains("Dots Fine"), "status: {}", s.status);
+        }
+        app.shared.borrow_mut().pending = Some(Request::Home);
+        app.handle_requests();
+        assert_eq!(app.page, Page::Home);
+        {
+            let s = app.shared.borrow();
+            assert!(!s.playing);
+            assert!(s.ui_dirty);
+        }
+        // New / Random from Home also land in the editor.
+        app.shared.borrow_mut().pending = Some(Request::New);
+        app.handle_requests();
+        assert_eq!(app.page, Page::Editor);
+        assert_eq!(app.shared.borrow().project.layers.len(), 1);
+    }
+
+    #[test]
+    fn save_default_filename_includes_background_shader() {
+        let mut p = Project::showcase();
+        assert_eq!(default_save_filename(&p), "wallpaper-aurora.json");
+        p.layers[0].shader_path = "res://shaders/dots.gdshader".into();
+        assert_eq!(default_save_filename(&p), "wallpaper-dots.json");
+        p.layers[0].shader_path = "unknown.gdshader".into();
+        assert_eq!(default_save_filename(&p), "wallpaper-gradient.json");
+        p.layers.clear();
+        assert_eq!(default_save_filename(&p), "wallpaper-gradient.json");
+    }
+
+    #[test]
+    fn new_and_random_requests_replace_the_project() {
+        let mut app = StudioApp::new(Project::showcase());
+        {
+            let mut s = app.shared.borrow_mut();
+            s.selected = 2;
+            s.pending = Some(Request::New);
+        }
+        app.handle_requests();
+        {
+            let s = app.shared.borrow();
+            assert_eq!(s.project.layers.len(), 1);
+            assert!(s.project.layers[0].is_background());
+            assert_eq!(s.selected, 0);
+            assert!(s.project.effects.is_empty());
+            assert!(s.ui_dirty && s.render_dirty);
+            assert_eq!(s.status, "New empty project");
+        }
+        // Random keeps the current canvas and produces a registered background.
+        {
+            let mut s = app.shared.borrow_mut();
+            s.project.canvas.width = 2560;
+            s.project.canvas.height = 1440;
+            s.pending = Some(Request::Random);
+        }
+        app.handle_requests();
+        {
+            let s = app.shared.borrow();
+            assert!(!s.project.layers.is_empty());
+            assert_eq!(s.project.background_index(), Some(0));
+            assert_eq!(
+                (s.project.canvas.width, s.project.canvas.height),
+                (2560, 1440)
+            );
+            let bg = s.project.background_layer().unwrap();
+            let id = normalize_background_shader(&bg.shader_path);
+            assert!(background_shaders().iter().any(|d| d.id == id));
+            assert!(s.status.starts_with("Random background:"));
+            assert_eq!(s.selected, 0);
+        }
     }
 
     #[test]

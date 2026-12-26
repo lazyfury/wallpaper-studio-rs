@@ -31,7 +31,6 @@ representative run after the renderer resource-reuse refactor.
 | showcase preview    | 1752×986  | 1.55 ms | 2.94 ms | 6.0 ms | 2.0 ms | goal |
 | showcase fast pass  | 900×506   | 1.46 ms | 1.47 ms | 4.0 ms | 1.0 ms | ok   |
 | showcase export 4K  | 3840×2160 | 5.18 ms | 6.04 ms | 30.0 ms | 8.0 ms | goal |
-| starfield preview   | 1752×986  | 3.37 ms | 3.45 ms | 8.0 ms | 3.0 ms | ok   |
 | nebula preview      | 1752×986  | 38.3 ms | 53.7 ms | 60.0 ms | 15.0 ms | ok  |
 | nebula fast pass    | 900×506   | 10.3 ms | 11.6 ms | 20.0 ms | 5.0 ms | ok   |
 | nebula export 4K    | 3840×2160 | 194 ms  | 230 ms  | 400.0 ms | 80.0 ms | ok |
@@ -94,5 +93,5 @@ showcase preview 3.20 ms, showcase fast pass 1.50 ms, showcase export 4K
     on 2026-12-26 because the shared machine's load caused medians above the old
     budget while the code was unchanged (p95 spikes came from GPU contention with
     other apps).
-  - `starfield preview` added with budget 8.0 ms / goal 3.0 ms when starfield was
-    introduced.
+  - `starfield preview` was removed together with the starfield shader on
+    2026-12-27.

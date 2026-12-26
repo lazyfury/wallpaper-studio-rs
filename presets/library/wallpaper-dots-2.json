@@ -1,0 +1,48 @@
+{
+  "version": 2,
+  "canvas": {
+    "width": 3840,
+    "height": 2160
+  },
+  "global_shader": "res://shaders/post_processing.gdshader",
+  "global_shader_params": {},
+  "effects": [],
+  "layers": [
+    {
+      "type": "background",
+      "texture_path": "",
+      "svg_source": "",
+      "position": {
+        "x": 0.5,
+        "y": 0.5
+      },
+      "scale": {
+        "x": 1.0,
+        "y": 1.0
+      },
+      "rotation": 0.0,
+      "opacity": 1.0,
+      "anchor": {
+        "x": 0.5,
+        "y": 0.5
+      },
+      "fit_mode": "custom",
+      "text": "",
+      "font_path": "",
+      "font_size": 64,
+      "color": "#ffffffff",
+      "h_align": "left",
+      "baseline": false,
+      "device_info": false,
+      "shader_path": "res://shaders/dots.gdshader",
+      "shader_params": {
+        "dot_ratio": 0.14999999105930328,
+        "scale": 33.0
+      },
+      "bg_type": "linear_gradient",
+      "color_a": "#111111ff",
+      "color_b": "#252525ff",
+      "angle": 0.40142572
+    }
+  ]
+}

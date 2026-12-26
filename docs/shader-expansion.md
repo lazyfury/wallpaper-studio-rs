@@ -131,12 +131,12 @@
 ### S1（已完成，2026-12-26）
 - **减摩擦重构**：`ShaderDef` 增加 `entry` 字段；`normalize_*` 改为查注册表；
   `wp-render` 的管线列表由注册表驱动（新增 shader 只改 registry + WGSL + globals 3 处）。
-- **新增背景**：`conic_gradient`、`waves`、`grid`、`starfield`（`has_time`，time 参数确定性动画）。
+- **新增背景**：`waves`、`grid`（`starfield`、`conic_gradient` 已按反馈移除）。
 - **新增图层**：`drop_shadow`（单 pass 7×7 高斯采样；文本栅格按参数自动扩 padding）、
   `gradient_map`、`color_adjust`。
 - **新增全局**：`color_grading`、`chromatic_aberration`。
 - **验证**：`--selfcheck` 覆盖全部背景/图层/全局 shader；契约测试自动覆盖新参数；
-  perf 新增 `starfield preview` 场景；CLI 渲染抽查图像。
+  CLI 渲染抽查图像。
 
 ### 后续 S2 / S3（尚未做）
 

@@ -6,9 +6,9 @@
 //   v1           : noise_amount, noise_scale, grain_amount, grain_scale
 //   v2           : background extras, by shader (see background_globals in
 //                  wp-render/src/globals.rs): dots/stripes dot|stripe_ratio in
-//                  z; conic repeat in x; waves amplitude/frequency in xy; grid
-//                  line_ratio/major_every/major_ratio in xyz; starfield
-//                  density/twinkle/seed in xyz. post: vignette_amount/softness
+//                  z; waves amplitude/frequency in xy; grid
+//                  line_ratio/major_every/major_ratio in xyz. post:
+//                  vignette_amount/softness
 //                  in xy (duotone amount in z, color_grading tint in x)
 //   v3           : resolution.x, resolution.y, opacity, kind
 //   color_d      : layer base color (text color; white for images)
@@ -176,40 +176,6 @@ fn fbm(x0: vec2<f32>) -> f32 {
         a = a * 0.5;
     }
     return v;
-}
-
-@fragment fn fs_starfield(in: VsOut) -> @location(0) vec4<f32> {
-    var p = iso_uv(in.uv, g.v3.xy);
-    let angle = g.v0.x;
-    let scale = g.v0.y;
-    let time = g.v0.z;
-    let density = g.v2.x;
-    let twinkle = g.v2.y;
-    let seed = g.v2.z;
-    let c = cos(angle);
-    let s = sin(angle);
-    p = vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y) * scale;
-    let cell = floor(p);
-    let f = fract(p) - vec2<f32>(0.5);
-    let h = rand(cell + vec2<f32>(seed, seed * 0.7));
-    let h2 = rand(cell * 1.31 + vec2<f32>(seed + 17.0, seed * 0.3 + 5.0));
-    let present = step(1.0 - density, h);
-    let offset = (vec2<f32>(h2, rand(cell + vec2<f32>(3.0, 7.0))) - vec2<f32>(0.5)) * 0.5;
-    let d = length(f - offset);
-    let core = smoothstep(0.18, 0.0, d);
-    let tw = 1.0 - twinkle * (0.5 + 0.5 * sin(time * 6.2831853 + h * 40.0));
-    let star = clamp(core * present * tw, 0.0, 1.0);
-    return vec4<f32>(mix(g.color_a.rgb, g.color_b.rgb, star) * g.v3.z, 1.0);
-}
-
-@fragment fn fs_conic_gradient(in: VsOut) -> @location(0) vec4<f32> {
-    let p = iso_uv(in.uv, g.v3.xy);
-    let ang = atan2(p.y, p.x) + g.v0.x;
-    let repeat = max(g.v2.x, 1.0);
-    let t = fract(ang / 6.2831853 * repeat);
-    // Triangle wave gives a seamless wrap instead of a hard seam.
-    let tri = 1.0 - abs(t * 2.0 - 1.0);
-    return vec4<f32>(mix(g.color_a.rgb, g.color_b.rgb, tri) * g.v3.z, 1.0);
 }
 
 @fragment fn fs_waves(in: VsOut) -> @location(0) vec4<f32> {

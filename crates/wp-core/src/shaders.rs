@@ -126,7 +126,6 @@ static NEBULA_PARAMS: &[ParamDef] = &[
     ParamDef::float("time", "Export Time", 0.0, 0.0, 10.0, 0.05),
     ParamDef::float("brightness", "Brightness", 2.0, 0.25, 4.0, 0.05),
 ];
-static CONIC_PARAMS: &[ParamDef] = &[ParamDef::float("repeat", "Repeat", 1.0, 1.0, 8.0, 1.0)];
 static WAVES_PARAMS: &[ParamDef] = &[
     ParamDef::float("scale", "Scale", 2.0, 0.5, 8.0, 0.05),
     ParamDef::float("amplitude", "Amplitude", 0.6, 0.0, 1.0, 0.01),
@@ -137,13 +136,6 @@ static GRID_PARAMS: &[ParamDef] = &[
     ParamDef::float("line_ratio", "Line Width", 0.06, 0.01, 0.5, 0.005),
     ParamDef::float("major_every", "Major Every", 4.0, 2.0, 10.0, 1.0),
     ParamDef::float("major_ratio", "Major Width", 2.0, 1.0, 4.0, 0.1),
-];
-static STARFIELD_PARAMS: &[ParamDef] = &[
-    ParamDef::float("scale", "Scale", 16.0, 4.0, 60.0, 0.5),
-    ParamDef::float("density", "Density", 0.25, 0.0, 1.0, 0.01),
-    ParamDef::float("twinkle", "Twinkle", 0.3, 0.0, 1.0, 0.01),
-    ParamDef::float("time", "Export Time", 0.0, 0.0, 10.0, 0.05),
-    ParamDef::float("seed", "Seed", 0.0, 0.0, 100.0, 1.0),
 ];
 
 static BACKGROUND: &[ShaderDef] = &[
@@ -196,14 +188,6 @@ static BACKGROUND: &[ShaderDef] = &[
         heavy: true,
     },
     ShaderDef {
-        id: "conic_gradient",
-        label: "Conic Gradient",
-        entry: "fs_conic_gradient",
-        params: CONIC_PARAMS,
-        has_time: false,
-        heavy: false,
-    },
-    ShaderDef {
         id: "waves",
         label: "Waves",
         entry: "fs_waves",
@@ -217,14 +201,6 @@ static BACKGROUND: &[ShaderDef] = &[
         entry: "fs_grid",
         params: GRID_PARAMS,
         has_time: false,
-        heavy: false,
-    },
-    ShaderDef {
-        id: "starfield",
-        label: "Starfield",
-        entry: "fs_starfield",
-        params: STARFIELD_PARAMS,
-        has_time: true,
         heavy: false,
     },
 ];
@@ -446,8 +422,8 @@ mod tests {
             "nebula"
         );
         assert_eq!(
-            normalize_background_shader("res://shaders/starfield.gdshader"),
-            "starfield"
+            normalize_background_shader("res://shaders/waves.gdshader"),
+            "waves"
         );
         assert_eq!(normalize_background_shader("unknown"), "gradient");
         assert_eq!(
@@ -523,7 +499,7 @@ mod tests {
             .filter(|d| d.has_time)
             .map(|d| d.id)
             .collect();
-        assert_eq!(animated, vec!["nebula", "starfield"]);
+        assert_eq!(animated, vec!["nebula"]);
         // Layer/global shaders are currently deterministic (no time uniform).
         for def in layer_shaders().iter().chain(global_shaders()) {
             assert!(!def.has_time, "{} unexpectedly animated", def.id);
