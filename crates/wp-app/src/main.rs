@@ -1,3 +1,4 @@
+mod design;
 mod gui;
 mod icons;
 mod widgets;

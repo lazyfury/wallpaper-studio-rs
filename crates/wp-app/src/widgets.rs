@@ -12,6 +12,8 @@ use igui_ui::{
     Align, Container, FlexStyle, InteractState, Justify, MouseFilter, PointerPhase, SurfaceStyle,
 };
 
+use crate::design;
+
 // ---------------------------------------------------------------------------
 // Slider
 // ---------------------------------------------------------------------------
@@ -68,7 +70,7 @@ impl Component for Slider {
     }
 
     fn prepare(&mut self) {
-        self.spec.data.min_size = Size::new(80.0, 32.0);
+        self.spec.data.min_size = Size::new(80.0, design::CONTROL_MD);
         self.spec.data.layout.grow = 1.0;
         self.spec.data.mouse_filter = MouseFilter::Stop;
         self.spec.data.cursor = Cursor::Pointer;
@@ -91,11 +93,11 @@ impl Component for Slider {
                 } else {
                     palette.muted
                 };
-                let base_y = rect.top() + 11.0;
+                let base_y = rect.top() + design::SPACE_LG;
                 ctx.draw_text(
                     label.clone(),
                     Vec2::new(rect.left(), base_y),
-                    11.0,
+                    design::FONT_CAPTION,
                     TextAlign::Left,
                     Paint::solid(label_color),
                 );
@@ -103,7 +105,7 @@ impl Component for Slider {
                 ctx.draw_text(
                     value_text,
                     Vec2::new(rect.right(), base_y),
-                    11.0,
+                    design::FONT_CAPTION,
                     TextAlign::Right,
                     Paint::solid(palette.foreground),
                 );
@@ -113,21 +115,21 @@ impl Component for Slider {
                     Vec2::new(rect.left(), track_y),
                     Size::new(rect.size.width, track_h),
                 );
-                ctx.fill_rounded_rect(track, 1.5, palette.border);
+                ctx.fill_rounded_rect(track, track_h * 0.5, palette.border);
                 let knob_x = rect.left() + t * rect.size.width;
                 if knob_x > rect.left() + 0.5 {
                     let fill = Rect::from_min_size(
                         Vec2::new(rect.left(), track_y),
                         Size::new(knob_x - rect.left(), track_h),
                     );
-                    ctx.fill_rounded_rect(fill, 1.5, palette.accent);
+                    ctx.fill_rounded_rect(fill, track_h * 0.5, palette.accent);
                 }
                 let knob_color = if state.hovered || state.pressed {
                     palette.foreground
                 } else {
                     palette.accent
                 };
-                ctx.fill_circle(Vec2::new(knob_x, track_y + track_h * 0.5), 5.0, knob_color);
+                ctx.fill_circle(Vec2::new(knob_x, track_y + track_h * 0.5), 4.5, knob_color);
             },
         ));
 
@@ -268,8 +270,8 @@ impl IconButton {
             label: label.map(|s| s.to_string()),
             primary: false,
             danger: false,
-            icon_size: 13.0,
-            height: 24.0,
+            icon_size: design::ICON_SM,
+            height: design::CONTROL_SM,
         }
     }
 
@@ -308,8 +310,13 @@ impl Component for IconButton {
             FlexStyle::row()
                 .align(Align::Center)
                 .justify(Justify::Center)
-                .gap(4.0)
-                .padding(Edges::new(6.0, 2.0, 6.0, 2.0)),
+                .gap(design::SPACE_XS)
+                .padding(Edges::new(
+                    design::SPACE_SM,
+                    design::SPACE_2XS,
+                    design::SPACE_SM,
+                    design::SPACE_2XS,
+                )),
         )
     }
 
@@ -343,7 +350,7 @@ impl Component for IconButton {
             } else {
                 IColor::TRANSPARENT
             };
-            SurfaceStyle::new(bg).radius(5.0)
+            SurfaceStyle::new(bg).radius(design::RADIUS_MD)
         }));
 
         let palette = self.theme.palette();
@@ -434,13 +441,26 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
     )
 }
 
+const PICKER_SV_HEIGHT: f32 = 84.0;
+const PICKER_BAR_HEIGHT: f32 = 10.0;
+const PICKER_MIN_HEIGHT: f32 = 138.0;
+
 fn picker_regions(rect: Rect) -> (Rect, Rect, Rect) {
-    let pad = 8.0;
+    let pad = design::SPACE_MD;
     let x = rect.left() + pad;
     let w = (rect.size.width - pad * 2.0).max(10.0);
-    let sv = Rect::from_min_size(Vec2::new(x, rect.top() + pad), Size::new(w, 84.0));
-    let hue = Rect::from_min_size(Vec2::new(x, sv.bottom() + 8.0), Size::new(w, 10.0));
-    let alpha = Rect::from_min_size(Vec2::new(x, hue.bottom() + 8.0), Size::new(w, 10.0));
+    let sv = Rect::from_min_size(
+        Vec2::new(x, rect.top() + pad),
+        Size::new(w, PICKER_SV_HEIGHT),
+    );
+    let hue = Rect::from_min_size(
+        Vec2::new(x, sv.bottom() + design::SPACE_MD),
+        Size::new(w, PICKER_BAR_HEIGHT),
+    );
+    let alpha = Rect::from_min_size(
+        Vec2::new(x, hue.bottom() + design::SPACE_MD),
+        Size::new(w, PICKER_BAR_HEIGHT),
+    );
     (sv, hue, alpha)
 }
 
@@ -482,7 +502,7 @@ impl Component for ColorPicker {
 
     fn prepare(&mut self) {
         let theme = self.theme;
-        self.spec.data.min_size = Size::new(120.0, 138.0);
+        self.spec.data.min_size = Size::new(120.0, PICKER_MIN_HEIGHT);
         self.spec.data.layout.grow = 1.0;
         self.spec.data.mouse_filter = MouseFilter::Stop;
         self.spec.data.cursor = Cursor::Pointer;
@@ -490,7 +510,7 @@ impl Component for ColorPicker {
             let palette = theme.palette();
             SurfaceStyle::new(palette.surface_raised)
                 .border(palette.border)
-                .radius(6.0)
+                .radius(design::RADIUS_LG)
         }));
 
         let palette = theme.palette();
@@ -498,6 +518,7 @@ impl Component for ColorPicker {
         self.spec.foreground = Some(Box::new(
             move |ctx: &mut PaintContext, rect: Rect, _state: InteractState| {
                 let hsva = (get)();
+                let (check_a, check_b) = design::checker_colors(theme);
                 let (sv, hue, alpha) = picker_regions(rect);
 
                 // Saturation / value field.
@@ -517,7 +538,7 @@ impl Component for ColorPicker {
                         ctx.fill_rect(cell, IColor::new(r, g, b, 1.0));
                     }
                 }
-                ctx.stroke_rounded_rect(sv, 3.0, 1.0, palette.border);
+                ctx.stroke_rounded_rect(sv, design::RADIUS_SM, 1.0, palette.border);
 
                 // Hue bar.
                 let hue_cols = 24;
@@ -545,11 +566,7 @@ impl Component for ColorPicker {
                 let checks = 14;
                 let cw2 = alpha.size.width / checks as f32;
                 for i in 0..checks {
-                    let c = if i % 2 == 0 {
-                        IColor::from_rgba8(0x60, 0x60, 0x60, 0xff)
-                    } else {
-                        IColor::from_rgba8(0x3a, 0x3a, 0x3a, 0xff)
-                    };
+                    let c = if i % 2 == 0 { check_a } else { check_b };
                     ctx.fill_rect(
                         Rect::from_min_size(
                             Vec2::new(alpha.left() + i as f32 * cw2, alpha.top()),
@@ -707,7 +724,7 @@ impl Component for ColorSwatch {
     fn prepare(&mut self) {
         let theme = self.theme;
         let active = self.active;
-        self.spec.data.min_size = Size::new(28.0, 22.0);
+        self.spec.data.min_size = Size::new(28.0, design::CONTROL_XS);
         self.spec.data.layout.grow = 0.0;
         self.spec.data.layout.shrink = 0.0;
         self.spec.data.mouse_filter = MouseFilter::Stop;
@@ -716,17 +733,14 @@ impl Component for ColorSwatch {
         self.spec.foreground = Some(Box::new(
             move |ctx: &mut PaintContext, rect: Rect, state: InteractState| {
                 let palette = theme.palette();
+                let (check_a, check_b) = design::checker_colors(theme);
                 let r = rect;
                 // checkerboard behind translucent colors
                 let checks = 4;
                 let cw = r.size.width / checks as f32;
                 for i in 0..checks {
                     for j in 0..3 {
-                        let c = if (i + j) % 2 == 0 {
-                            IColor::from_rgba8(0x55, 0x55, 0x55, 0xff)
-                        } else {
-                            IColor::from_rgba8(0x33, 0x33, 0x33, 0xff)
-                        };
+                        let c = if (i + j) % 2 == 0 { check_a } else { check_b };
                         let h = r.size.height / 3.0;
                         ctx.fill_rect(
                             Rect::from_min_size(
@@ -738,13 +752,18 @@ impl Component for ColorSwatch {
                     }
                 }
                 let color = (get)();
-                ctx.fill_rounded_rect(r, 4.0, color);
+                ctx.fill_rounded_rect(r, design::RADIUS_MD, color);
                 let border = if active || state.hovered || state.pressed {
                     palette.accent
                 } else {
                     palette.border
                 };
-                ctx.stroke_rounded_rect(r, 4.0, if active { 2.0 } else { 1.0 }, border);
+                ctx.stroke_rounded_rect(
+                    r,
+                    design::RADIUS_MD,
+                    if active { 2.0 } else { 1.0 },
+                    border,
+                );
             },
         ));
     }
@@ -756,12 +775,12 @@ mod tests {
     use igui_components::{Column, Panel};
     use igui_core::{InputEvent, PointerButton, ViewportSize};
     use igui_scene::SceneChild;
-    use igui_theme::{compact_theme, Mode};
+    use igui_theme::Mode;
     use std::cell::Cell;
 
     #[test]
     fn dragging_updates_the_shared_value() {
-        let theme = compact_theme(Mode::Dark);
+        let theme = design::theme(Mode::Dark);
         let value = Rc::new(Cell::new(0.0f32));
         let v_get = value.clone();
         let v_set = value.clone();
@@ -824,7 +843,7 @@ mod tests {
     fn color_picker_pointer_updates_hsva() {
         use igui_core::InputEvent;
         use igui_core::PointerButton;
-        let theme = compact_theme(Mode::Dark);
+        let theme = design::theme(Mode::Dark);
         let value = Rc::new(Cell::new(Hsva {
             h: 0.0,
             s: 0.0,
@@ -917,7 +936,7 @@ mod tests {
 
     #[test]
     fn icon_button_clicks() {
-        let theme = compact_theme(Mode::Dark);
+        let theme = design::theme(Mode::Dark);
         let clicks = Rc::new(Cell::new(0u32));
         let c = clicks.clone();
         let button = IconButton::new(theme, crate::icons::PLUS, Some("Add"))

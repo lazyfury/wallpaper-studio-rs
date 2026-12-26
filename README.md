@@ -33,7 +33,11 @@ schema v2 format (and v1 files are migrated automatically).
   card to open it in the editor. The `Random` button derives new wallpapers from
   these library baselines (jittered background params + angle, keeping the
   preset's layers/colours/effects).
-- **Editor** (igui, compact theme, SVG icon buttons from `igui_svg`)
+- **Design system**: Compact Minimal Desktop UI tokens (`crates/wp-app/src/design.rs`)
+  with Light/Dark themes (toggle button in Home and Editor headers), semantic
+  palette, compact type scale and control metrics; see
+  [`docs/ui-design.md`](docs/ui-design.md).
+- **Editor** (igui, Compact Minimal Desktop UI theme, SVG icon buttons from `igui_svg`)
   - live preview, layer list, inspector with sliders
   - hex colour inputs with swatches and an inline **HSV colour picker**
     (saturation/value, hue, alpha)
@@ -120,8 +124,8 @@ cargo run --release -p wp_app --bin wallpaper-studio -- --selfcheck
 
 | Area | Action |
 |---|---|
-| Home | Preset gallery grid: click a card to open that preset in the editor; top bar `New` / `Random` / `Open` |
-| Header | Home icon (back to gallery), `New` (empty project), `Random` (random library baseline), `Dark` / `Light` presets, `Open` / `Save` (default name `wallpaper-<shader>.json`), `PNG` / `JPG` export, `Wallpaper` (set desktop), `Play` / `Pause`, icon-only `Undo` / `Redo` (`⌘Z`, `⇧⌘Z`, `Ctrl+Z`, `Ctrl+Y`) |
+| Home | Preset gallery grid: click a card to open that preset in the editor; top bar `New` / `Random` / `Open` / theme toggle (Sun/Moon) |
+| Header | Home icon (back to gallery), `New` (empty project), `Random` (random library baseline), `Dark` / `Light` presets, `Open` / `Save` (default name `wallpaper-<shader>.json`), `PNG` / `JPG` export, `Wallpaper` (set desktop), `Play` / `Pause`, icon-only `Undo` / `Redo` (`⌘Z`, `⇧⌘Z`, `Ctrl+Z`, `Ctrl+Y`), theme toggle (Sun/Moon) |
 | Preview | Click a layer to select, drag to move, drag a corner handle to scale around the anchor, drag the top handle to rotate, right-click a layer for the layer menu |
 | Layers | Click a row to select; right-click a row for Bring Forward / Send Backward / Bring to Front / Send to Back / Duplicate / Delete Layer (disabled for the background); `BG` `Text` `Logo` `Image` add buttons |
 | Inspector | Canvas resolution (`Canvas → Display (HD)` physical pixels), Device Guide, layer properties / shader, background shader / type / colours / params, global shader & effects; scroll with wheel/trackpad |
@@ -134,7 +138,7 @@ crates/wp-core      project model (schema v2), colour, presets + bundled shader 
 crates/wp-assets    rasterization: images, SVG (resvg), text (ab_glyph + fontdb fallback)
 crates/wp-render    wgpu compositor: WGSL shader library, offscreen render + readback, hit-test geometry
 crates/wp-platform  macOS NSWorkspace wallpaper, physical display size
-crates/wp-app       igui editor (igui_app + igui_winit + WgpuBackend), icons, widgets, CLI binary
+crates/wp-app       igui editor (igui_app + igui_winit + WgpuBackend), design tokens/themes, icons, widgets, CLI binary
 presets/            showcase, minimal_dark (v1), minimal_light (v1)
 presets/library/    bundled shader-library presets (Home gallery + Random baselines)
 ```

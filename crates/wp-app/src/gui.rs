@@ -16,7 +16,7 @@ use igui_core::{
 };
 use igui_render::{Paint, PaintContext, TextAlign, TextureId};
 use igui_scene::{SceneChild, SceneTree};
-use igui_theme::{compact_theme, ControlSize, Mode, Theme, Tone};
+use igui_theme::{ControlSize, Mode, Theme, Tone};
 use igui_ui::{Align, Clipboard, Control, Justify, MouseFilter, SizeBasis, TextMeasurer, Track};
 use igui_winit::{
     ClipboardPlugin, GpuConfig, ImePlugin, KeyboardPlugin, PointerPlugin, SharedBackend,
@@ -30,6 +30,7 @@ use wp_core::shaders::{
 use wp_core::{Color as WColor, Effect, Layer, Project, Vec2 as WVec2};
 use wp_render::{geometry_for_layer, hit_test, Compositor};
 
+use crate::design;
 use crate::icons;
 use crate::widgets::{ColorPicker, ColorSwatch, Hsva, IconButton, Slider, SvgIcon};
 
@@ -41,8 +42,7 @@ const GALLERY_W: u32 = 960;
 const GALLERY_H: u32 = 540;
 /// Bump when thumbnail rendering changes so cached PNGs are regenerated.
 const GALLERY_CACHE_VERSION: u32 = 1;
-const HOME_THUMB_HEIGHT: f32 = 190.0;
-const INSPECTOR_W: f32 = 344.0;
+const INSPECTOR_W: f32 = design::SIDEBAR_WIDTH;
 /// Low-resolution pass used while editing heavy shaders (nebula) and during
 /// playback so switching/first paint feels instant.
 const FAST_MAX_DIM: u32 = 900;
@@ -185,6 +185,8 @@ struct Shared {
     pointer_down: bool,
     end_gesture: bool,
     text_merge_until: Option<Instant>,
+    /// UI theme mode (Light / Dark); switched from the header toggle.
+    mode: Mode,
 }
 
 impl Shared {
@@ -210,6 +212,7 @@ impl Shared {
             pointer_down: false,
             end_gesture: false,
             text_merge_until: None,
+            mode: Mode::Dark,
         }
     }
 
@@ -401,7 +404,7 @@ impl StudioApp {
     }
 
     fn new_with_page(project: Project, page: Page) -> Self {
-        let theme = compact_theme(Mode::Dark);
+        let theme = design::theme(Mode::Dark);
         Self {
             theme,
             shared: Rc::new(RefCell::new(Shared::new(project))),
@@ -466,7 +469,7 @@ fn heavy_background(project: &Project) -> bool {
 }
 
 fn preview_image_rect(area: Rect, cw: f32, ch: f32) -> Rect {
-    let pad = 16.0;
+    let pad = design::SPACE_XL;
     let avail_w = (area.size.width - pad * 2.0).max(1.0);
     let avail_h = (area.size.height - pad * 2.0).max(1.0);
     let scale = (avail_w / cw).min(avail_h / ch);
@@ -764,7 +767,7 @@ fn field_row(
 ) -> Row {
     let input = TextInput::new(theme)
         .value(value)
-        .min_width(150.0)
+        .min_width(design::FIELD_INPUT_MIN_WIDTH)
         .size(ControlSize::Mini)
         .grow(1.0);
     let editor = input.shared();
@@ -774,14 +777,14 @@ fn field_row(
         target,
     });
     Row::new()
-        .gap(6.0)
+        .gap(design::SPACE_SM)
         .align(Align::Center)
-        .min_size(0.0, 26.0)
+        .min_size(0.0, design::CONTROL_SM)
         .grow(1.0)
         .child(
             Text::small(label, theme)
                 .tone(Tone::Muted)
-                .min_size(72.0, 0.0),
+                .min_size(design::FIELD_LABEL_WIDTH, 0.0),
         )
         .child(input)
 }
@@ -805,7 +808,7 @@ fn color_row(
     };
     let input = TextInput::new(theme)
         .value(&current_hex)
-        .min_width(150.0)
+        .min_width(design::FIELD_INPUT_MIN_WIDTH)
         .size(ControlSize::Mini)
         .grow(1.0);
     let editor = input.shared();
@@ -847,19 +850,19 @@ fn color_row(
     });
 
     let row = Row::new()
-        .gap(6.0)
+        .gap(design::SPACE_SM)
         .align(Align::Center)
-        .min_size(0.0, 26.0)
+        .min_size(0.0, design::CONTROL_SM)
         .grow(1.0)
         .child(
             Text::small(label, theme)
                 .tone(Tone::Muted)
-                .min_size(72.0, 0.0),
+                .min_size(design::FIELD_LABEL_WIDTH, 0.0),
         )
         .child(input)
         .child(swatch);
 
-    let mut col = Column::new().gap(4.0).grow(1.0).child(row);
+    let mut col = Column::new().gap(design::SPACE_XS).grow(1.0).child(row);
     if picker_open {
         let sh_get = shared.clone();
         let target_set = target.clone();
@@ -901,7 +904,7 @@ fn multi_line_row(
     let area = TextArea::new(theme)
         .value(value)
         .rows(rows)
-        .min_width(220.0)
+        .min_width(design::TEXTAREA_MIN_WIDTH)
         .size(ControlSize::Mini)
         .grow(1.0);
     let editor = area.shared();
@@ -911,7 +914,7 @@ fn multi_line_row(
         target,
     });
     Column::new()
-        .gap(4.0)
+        .gap(design::SPACE_XS)
         .grow(1.0)
         .child(Text::small(label, theme).tone(Tone::Muted))
         .child(area)
@@ -925,26 +928,30 @@ fn cycle_row(
     on_next: impl FnMut(&mut SceneTree, igui_core::NodeId) + 'static,
 ) -> Row {
     Row::new()
-        .gap(4.0)
+        .gap(design::SPACE_XS)
         .align(Align::Center)
-        .min_size(0.0, 26.0)
+        .min_size(0.0, design::CONTROL_SM)
         .grow(1.0)
         .child(
             Text::small(label, theme)
                 .tone(Tone::Muted)
-                .min_size(72.0, 0.0),
+                .min_size(design::FIELD_LABEL_WIDTH, 0.0),
         )
         .child(
             IconButton::new(theme, icons::CHEVRON_LEFT, None)
-                .icon_size(13.0)
-                .height(22.0)
+                .icon_size(design::ICON_SM)
+                .height(design::CONTROL_XS)
                 .on_click(on_prev),
         )
-        .child(Text::small(value, theme).min_size(126.0, 0.0).max_lines(1))
+        .child(
+            Text::small(value, theme)
+                .min_size(design::CYCLE_VALUE_WIDTH, 0.0)
+                .max_lines(1),
+        )
         .child(
             IconButton::new(theme, icons::CHEVRON_RIGHT, None)
-                .icon_size(13.0)
-                .height(22.0)
+                .icon_size(design::ICON_SM)
+                .height(design::CONTROL_XS)
                 .on_click(on_next),
         )
 }
@@ -965,12 +972,12 @@ fn slider_row(
 
 fn section_header(theme: &'static dyn Theme, icon: &str, text: &str) -> Row {
     Row::new()
-        .gap(5.0)
+        .gap(design::SPACE_XS)
         .align(Align::Center)
-        .padding(Edges::new(0.0, 5.0, 0.0, 1.0))
+        .padding(Edges::new(0.0, design::SPACE_XS, 0.0, design::SPACE_2XS))
         .child(
             SvgIcon::new(theme, icon)
-                .size(12.0)
+                .size(design::ICON_XS)
                 .color(theme.palette().accent),
         )
         .child(
@@ -1107,9 +1114,9 @@ fn grid3x3(
     anchor_mode: bool,
 ) -> Column {
     let labels = [["↖", "↑", "↗"], ["←", "•", "→"], ["↙", "↓", "↘"]];
-    let mut col = Column::new().gap(2.0).grow(1.0);
+    let mut col = Column::new().gap(design::SPACE_2XS).grow(1.0);
     for (row_i, row_labels) in labels.iter().enumerate() {
-        let mut row = Row::new().gap(2.0);
+        let mut row = Row::new().gap(design::SPACE_2XS);
         for (col_i, label) in row_labels.iter().enumerate() {
             let sh = shared.clone();
             let cx = col_i as f32 * 0.5;
@@ -1117,7 +1124,7 @@ fn grid3x3(
             row = row.child(
                 Button::ghost(*label, theme)
                     .mini()
-                    .min_size(32.0, 20.0)
+                    .min_size(32.0, design::CONTROL_XS)
                     .on_click(move |_, _| {
                         let mut s = sh.borrow_mut();
                         let guide_rect = if !anchor_mode && s.guide.align_to_guide {
@@ -1178,6 +1185,31 @@ fn gallery_thumb_filename(id: &str, source: &str) -> String {
     format!("{id}-{:016x}.png", h.finish())
 }
 
+/// Header/home theme toggle: Sun in dark mode (switch to light), Moon in light.
+fn theme_toggle_button(theme: &'static dyn Theme, shared: &Rc<RefCell<Shared>>) -> IconButton {
+    let icon = if theme.mode().is_dark() {
+        icons::SUN
+    } else {
+        icons::MOON
+    };
+    let sh = shared.clone();
+    IconButton::new(theme, icon, None).on_click(move |_, _| {
+        let mut s = sh.borrow_mut();
+        s.mode = design::toggle_mode(s.mode);
+        s.ui_dirty = true;
+    })
+}
+
+/// Intersects a control's own rect with the inherited paint clip so custom
+/// foreground drawing (e.g. gallery thumbnails) never escapes a scroll
+/// container's viewport.
+fn clipped_rect(current: Option<Rect>, rect: Rect) -> Option<Rect> {
+    match current {
+        Some(clip) => clip.intersection(rect),
+        None => Some(rect),
+    }
+}
+
 /// Crops the 16:9 gallery thumbnail to cover `rect_w` × `rect_h` (texture
 /// pixel source rect for `draw_image`).
 fn gallery_cover_source(rect_w: f32, rect_h: f32) -> Option<Rect> {
@@ -1230,31 +1262,42 @@ fn build_home_ui(
             sh.borrow_mut().pending = Some(Request::Open);
         }),
     );
+    buttons.push(theme_toggle_button(theme, shared));
     let top = Row::new()
         .justify(Justify::SpaceBetween)
         .align(Align::Center)
-        .gap(4.0)
-        .padding(Edges::new(12.0, 6.0, 12.0, 6.0))
+        .gap(design::SPACE_XS)
+        .padding(Edges::new(
+            design::HEADER_PADDING_X,
+            design::SPACE_SM,
+            design::HEADER_PADDING_X,
+            design::SPACE_SM,
+        ))
         .background(theme.palette().surface_raised)
         .child(
             Row::new()
-                .gap(6.0)
+                .gap(design::SPACE_SM)
                 .align(Align::Center)
                 .child(
                     SvgIcon::new(theme, icons::LOGO)
-                        .size(16.0)
+                        .size(design::ICON_MD)
                         .color(theme.palette().accent),
                 )
-                .child(Text::subheading("Wallpaper Studio", theme))
+                .child(Text::heading("Wallpaper Studio", theme))
                 .child(Text::caption("Shader Library", theme).tone(Tone::Muted)),
         )
-        .child(Row::new().gap(4.0).align(Align::Center).children(buttons));
+        .child(
+            Row::new()
+                .gap(design::SPACE_XS)
+                .align(Align::Center)
+                .children(buttons),
+        );
 
     // ---- gallery grid ----
     let presets = wp_core::presets::library_presets();
-    let mut grid = Grid::new(vec![Track::Fr(1.0); 3])
-        .gap(14.0)
-        .padding(Edges::all(16.0));
+    let mut grid = Grid::new(vec![Track::Fr(1.0); design::GALLERY_COLUMNS])
+        .gap(design::GALLERY_GAP)
+        .padding(Edges::all(design::GALLERY_PADDING));
     for (idx, preset) in presets.iter().enumerate() {
         let tex = TextureId::new(GALLERY_TEX_BASE + idx as u32);
         let project = wp_core::presets::load_named(preset.id).ok();
@@ -1275,22 +1318,26 @@ fn build_home_ui(
         let id = preset.id;
         let sh = shared.clone();
         let card = Card::new(theme)
-            .padding(Edges::all(8.0))
-            .gap(6.0)
+            .padding(Edges::all(design::SPACE_MD))
+            .gap(design::SPACE_SM)
+            .radius(design::RADIUS_LG)
             .cursor(Cursor::Pointer)
             .on_click(move |_, _| {
                 sh.borrow_mut().pending = Some(Request::Preset(id));
             })
             .child(
                 Panel::new()
-                    .color(IColor::from_rgba8(0x0c, 0x0e, 0x12, 0xff))
+                    .color(design::preview_backdrop(theme))
                     .border(None)
                     .mouse_filter(MouseFilter::Ignore)
-                    .min_size(0.0, HOME_THUMB_HEIGHT)
+                    .min_size(0.0, design::GALLERY_THUMB_HEIGHT)
                     .foreground(move |paint, rect, _state| {
+                        let Some(clip) = clipped_rect(paint.current_clip(), rect) else {
+                            return;
+                        };
                         if let Some(src) = gallery_cover_source(rect.size.width, rect.size.height) {
                             paint.save();
-                            paint.clip_rect(rect);
+                            paint.clip_rect(clip);
                             paint.draw_image(tex, rect, Some(src), Paint::solid(IColor::WHITE));
                             paint.restore();
                         }
@@ -1318,7 +1365,12 @@ fn build_home_ui(
         .child(top)
         .child(
             Row::new()
-                .padding(Edges::new(16.0, 10.0, 16.0, 0.0))
+                .padding(Edges::new(
+                    design::GALLERY_PADDING,
+                    design::SPACE_MD,
+                    design::GALLERY_PADDING,
+                    0.0,
+                ))
                 .child(hint),
         )
         .child(scroll);
@@ -1468,34 +1520,40 @@ fn build_ui(
             }
         }),
     );
+    header_buttons.push(theme_toggle_button(theme, shared));
 
     let header = Row::new()
         .justify(Justify::SpaceBetween)
         .align(Align::Center)
-        .gap(4.0)
-        .padding(Edges::new(10.0, 5.0, 10.0, 5.0))
+        .gap(design::SPACE_XS)
+        .padding(Edges::new(
+            design::HEADER_PADDING_X,
+            design::HEADER_PADDING_Y,
+            design::HEADER_PADDING_X,
+            design::HEADER_PADDING_Y,
+        ))
         .background(theme.palette().surface_raised)
         .child(
             Row::new()
-                .gap(6.0)
+                .gap(design::SPACE_SM)
                 .align(Align::Center)
                 .child(
                     SvgIcon::new(theme, icons::LOGO)
-                        .size(16.0)
+                        .size(design::ICON_MD)
                         .color(theme.palette().accent),
                 )
                 .child(Text::subheading("Wallpaper Studio", theme)),
         )
         .child(
             Row::new()
-                .gap(4.0)
+                .gap(design::SPACE_XS)
                 .align(Align::Center)
                 .children(header_buttons),
         );
 
     // ---- preview panel ----
     let preview_panel = Panel::new()
-        .color(IColor::from_rgba8(0x0c, 0x0e, 0x12, 0xff))
+        .color(design::preview_backdrop(theme))
         .border(None)
         .grow(1.0)
         .clip(true)
@@ -1530,8 +1588,13 @@ fn build_ui(
     let status_bar = Row::new()
         .justify(Justify::SpaceBetween)
         .align(Align::Center)
-        .gap(8.0)
-        .padding(Edges::new(10.0, 3.0, 10.0, 3.0))
+        .gap(design::SPACE_MD)
+        .padding(Edges::new(
+            design::STATUS_PADDING_X,
+            design::STATUS_PADDING_Y,
+            design::STATUS_PADDING_X,
+            design::STATUS_PADDING_Y,
+        ))
         .background(theme.palette().surface_raised)
         .child(
             Text::caption(status_text, theme)
@@ -1579,7 +1642,10 @@ fn build_inspector(
     project: &Project,
     bindings: &mut Vec<TextBinding>,
 ) -> Column {
-    let mut col = Column::new().gap(5.0).padding(Edges::all(8.0)).grow(1.0);
+    let mut col = Column::new()
+        .gap(design::SPACE_XS)
+        .padding(Edges::all(design::SPACE_MD))
+        .grow(1.0);
 
     // ---- Canvas ----
     col = col.child(section_header(theme, icons::MONITOR, "CANVAS"));
@@ -1597,7 +1663,7 @@ fn build_inspector(
         ));
         let sh = shared.clone();
         col = col.child(
-            Row::new().gap(6.0).child(
+            Row::new().gap(design::SPACE_SM).child(
                 Button::ghost("Canvas → Display (HD)", theme)
                     .mini()
                     .on_click(move |_, _| {
@@ -1651,7 +1717,7 @@ fn build_inspector(
         let sh_align = shared.clone();
         col = col.child(
             Flex::row()
-                .gap(10.0)
+                .gap(design::SPACE_MD)
                 .padding(Edges::ZERO)
                 .align(Align::Center)
                 .wrap(true)
@@ -1731,14 +1797,14 @@ fn build_inspector(
         );
         col = col.child(
             Flex::row()
-                .gap(2.0)
+                .gap(design::SPACE_2XS)
                 .padding(Edges::ZERO)
                 .wrap(true)
                 .children(add_buttons),
         );
     }
 
-    let mut list_col = Column::new().gap(2.0).grow(1.0);
+    let mut list_col = Column::new().gap(design::SPACE_2XS).grow(1.0);
     for (i, layer) in project.layers.iter().enumerate() {
         let label = match layer.kind.as_str() {
             "background" => {
@@ -1765,10 +1831,15 @@ fn build_inspector(
         let sh_click = shared.clone();
         let sh_bg = shared.clone();
         let row = Flex::row()
-            .gap(5.0)
+            .gap(design::SPACE_XS)
             .align(Align::Center)
-            .padding(Edges::new(6.0, 3.0, 6.0, 3.0))
-            .min_size(0.0, 22.0)
+            .padding(Edges::new(
+                design::SPACE_SM,
+                design::SPACE_XS,
+                design::SPACE_SM,
+                design::SPACE_XS,
+            ))
+            .min_size(0.0, design::CONTROL_XS)
             .grow(1.0)
             .on_click(move |_, _| {
                 let mut s = sh_click.borrow_mut();
@@ -1780,7 +1851,7 @@ fn build_inspector(
             })
             .dynamic_background(move |_| {
                 if sh_bg.borrow().selected == i {
-                    igui_ui::SurfaceStyle::new(theme.palette().selection).radius(4.0)
+                    igui_ui::SurfaceStyle::new(theme.palette().selection).radius(design::RADIUS_MD)
                 } else {
                     igui_ui::SurfaceStyle::new(IColor::TRANSPARENT)
                 }
@@ -1796,7 +1867,11 @@ fn build_inspector(
                     s.context_menu = Some((i, pos));
                 }
             })
-            .child(SvgIcon::new(theme, type_icon).size(12.0).tone(Tone::Muted))
+            .child(
+                SvgIcon::new(theme, type_icon)
+                    .size(design::ICON_XS)
+                    .tone(Tone::Muted),
+            )
             .child(Text::small(label, theme).max_lines(1).ellipsis(true));
         list_col = list_col.child(row);
     }
@@ -2025,7 +2100,7 @@ fn build_inspector(
             ));
             let sh = shared.clone();
             col = col.child(
-                Row::new().gap(6.0).align(Align::Center).child(
+                Row::new().gap(design::SPACE_SM).align(Align::Center).child(
                     Checkbox::new("Baseline mode", theme)
                         .checked(layer.baseline)
                         .on_change(move |v| {
@@ -2047,16 +2122,15 @@ fn build_inspector(
                 TextTarget::LayerTexturePath(selected),
             ));
             let sh = shared.clone();
-            col =
-                col.child(
-                    Row::new().gap(6.0).child(
-                        Button::ghost("Choose File…", theme)
-                            .mini()
-                            .on_click(move |_, _| {
-                                sh.borrow_mut().pending = Some(Request::PickTexture(selected));
-                            }),
-                    ),
-                );
+            col = col.child(
+                Row::new().gap(design::SPACE_SM).child(
+                    Button::ghost("Choose File…", theme)
+                        .mini()
+                        .on_click(move |_, _| {
+                            sh.borrow_mut().pending = Some(Request::PickTexture(selected));
+                        }),
+                ),
+            );
         }
 
         let fit_modes = ["custom", "fit", "fill", "stretch", "center", "keep_aspect"];
@@ -2238,7 +2312,7 @@ fn build_inspector(
         }
         let sh = shared.clone();
         col = col.child(
-            Row::new().gap(6.0).child(
+            Row::new().gap(design::SPACE_SM).child(
                 IconButton::new(theme, icons::TRASH, Some("Delete Layer"))
                     .danger()
                     .on_click(move |_, _| {
@@ -2589,6 +2663,16 @@ fn drain_menu_action(shared: &Rc<RefCell<Shared>>) -> bool {
 // ---------------------------------------------------------------------------
 
 impl StudioApp {
+    /// Applies a pending Light/Dark theme switch from the shared state.
+    fn sync_theme(&mut self) {
+        let mode = self.shared.borrow().mode;
+        if self.theme.mode() != mode {
+            self.theme = design::theme(mode);
+            self.overlays = Overlays::new(self.theme);
+            self.shared.borrow_mut().ui_dirty = true;
+        }
+    }
+
     fn do_undo(&mut self) {
         let mut s = self.shared.borrow_mut();
         if !s.undo() {
@@ -3448,6 +3532,7 @@ impl AppLogic for StudioApp {
     }
 
     fn update(&mut self, ctx: &FrameContext<'_>) {
+        self.sync_theme();
         self.overlays.update(ctx.delta());
         // 0. Sync the hex input when the colour picker changed a colour.
         if self.shared.borrow().picker_changed {
@@ -3617,6 +3702,11 @@ impl AppLogic for StudioApp {
         let Some(area) = self.preview_area_rect() else {
             return;
         };
+        // Preview image, Device Guide and selection handles live inside the
+        // preview panel; clip them there so a layer handle/rotation knob near
+        // the edge cannot paint over the header, inspector or status bar.
+        paint.save();
+        paint.clip_rect(area);
         let (cw, ch, selected) = {
             let s = self.shared.borrow();
             let (cw, ch) = canvas_dims(&s.project);
@@ -3629,7 +3719,7 @@ impl AppLogic for StudioApp {
             paint.draw_text(
                 "Rendering preview…",
                 Vec2::new(img.center().x, img.center().y),
-                13.0,
+                design::FONT_BODY,
                 TextAlign::Center,
                 Paint::solid(self.theme.palette().muted),
             );
@@ -3649,7 +3739,7 @@ impl AppLogic for StudioApp {
             let gy1 = gy0 + r.size.height * img.size.height;
             let vw = (r.size.width * cw).round() as i64;
             let vh = (r.size.height * ch).round() as i64;
-            let dim = IColor::from_rgba8(0, 0, 0, 120);
+            let dim = design::OVERLAY_DIM;
             paint.save();
             paint.clip_rect(img);
             // Dim outside strips (clamped to the preview image).
@@ -3683,7 +3773,7 @@ impl AppLogic for StudioApp {
                 }
             }
             // Dashed reference frame.
-            let line = IColor::from_rgba8(0xff, 0xff, 0xff, 0xd8);
+            let line = design::OVERLAY_LINE;
             dashed_line(paint, Vec2::new(gx0, gy0), Vec2::new(gx1, gy0), line, 1.2);
             dashed_line(paint, Vec2::new(gx1, gy0), Vec2::new(gx1, gy1), line, 1.2);
             dashed_line(paint, Vec2::new(gx1, gy1), Vec2::new(gx0, gy1), line, 1.2);
@@ -3695,7 +3785,7 @@ impl AppLogic for StudioApp {
                 "{name} · {dw}×{dh} px · visible {vw}×{vh} px ({:.2}:1)",
                 dw as f32 / dh.max(1) as f32
             );
-            let font_size = 10.5;
+            let font_size = design::FONT_CAPTION;
             let text_w = ctx
                 .service::<Rc<dyn TextMeasurer>>()
                 .map(|m| m.measure_run(&label, font_size))
@@ -3708,14 +3798,14 @@ impl AppLogic for StudioApp {
             paint.fill_rounded_rect(
                 Rect::from_min_size(Vec2::new(lx - 4.0, ly - 3.0), Size::new(text_w + 8.0, 17.0)),
                 4.0,
-                IColor::from_rgba8(0, 0, 0, 155),
+                design::OVERLAY_BADGE_BG,
             );
             paint.draw_text(
                 label,
                 Vec2::new(lx, ly + 10.0),
                 font_size,
                 TextAlign::Left,
-                Paint::solid(IColor::from_rgba8(0xff, 0xff, 0xff, 0xdd)),
+                Paint::solid(design::OVERLAY_TEXT),
             );
         }
         let selected_is_bg = self
@@ -3756,7 +3846,8 @@ impl AppLogic for StudioApp {
                 }
             }
         }
-        paint.stroke_rect(img, 1.0, IColor::from_rgba8(0xff, 0xff, 0xff, 0x22));
+        paint.stroke_rect(img, 1.0, design::OVERLAY_BORDER);
+        paint.restore();
         self.overlays.paint(paint);
     }
 
@@ -3814,7 +3905,7 @@ mod tests {
 
     #[test]
     fn main_layout_has_header_preview_inspector_and_status() {
-        let theme = compact_theme(Mode::Dark);
+        let theme = design::theme(Mode::Dark);
         let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
         let (mut tree, mut built) = build_ui(theme, &shared, ScrollViewState::new());
         let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
@@ -3931,7 +4022,7 @@ mod tests {
 
     #[test]
     fn layer_context_actions_reorder_duplicate_and_delete() {
-        let theme = compact_theme(Mode::Dark);
+        let theme = design::theme(Mode::Dark);
         let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
         // [bg, title(1), subtitle(2)]
         let n = shared.borrow().project.layers.len();
@@ -4020,7 +4111,7 @@ mod tests {
 
     #[test]
     fn header_buttons_wire_requests() {
-        let theme = compact_theme(Mode::Dark);
+        let theme = design::theme(Mode::Dark);
         let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
         let (mut tree, mut built) = build_ui(theme, &shared, ScrollViewState::new());
         let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
@@ -4250,6 +4341,58 @@ mod tests {
     }
 
     #[test]
+    fn sync_theme_applies_light_and_dark_mode() {
+        let mut app = StudioApp::new_with_page(Project::showcase(), Page::Editor);
+        assert_eq!(app.theme.mode(), Mode::Dark);
+        app.shared.borrow_mut().mode = Mode::Light;
+        app.sync_theme();
+        assert_eq!(app.theme.mode(), Mode::Light);
+        assert!(app.shared.borrow().ui_dirty);
+        app.rebuild_ui(None, None);
+        assert_eq!(app.theme.mode(), Mode::Light);
+        // Switching back to Dark also rebuilds cleanly.
+        app.shared.borrow_mut().mode = Mode::Dark;
+        app.sync_theme();
+        assert_eq!(app.theme.mode(), Mode::Dark);
+        app.rebuild_ui(None, None);
+    }
+
+    #[test]
+    fn both_themes_build_home_and_editor_layouts() {
+        let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
+        for mode in [Mode::Light, Mode::Dark] {
+            let theme = design::theme(mode);
+            let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+            // Editor layout
+            let (mut tree, mut built) = build_ui(theme, &shared, ScrollViewState::new());
+            igui_ui::layout(&mut tree, viewport);
+            tree.update();
+            if built.scroll.sync(&mut tree) {
+                igui_ui::layout(&mut tree, viewport);
+                tree.update();
+            }
+            assert!(
+                tree.data::<Control>(built.preview_slot.get().unwrap())
+                    .map(|c| c.data.rect.size.height > 400.0)
+                    .unwrap_or(false),
+                "{mode:?} editor preview laid out"
+            );
+            // Home layout
+            let (mut tree, mut home) = build_home_ui(theme, &shared, ScrollViewState::new());
+            igui_ui::layout(&mut tree, viewport);
+            tree.update();
+            if home.scroll.sync(&mut tree) {
+                igui_ui::layout(&mut tree, viewport);
+                tree.update();
+            }
+            assert!(
+                home.scroll.content_height() > viewport.logical_size().height,
+                "{mode:?} gallery scrolls"
+            );
+        }
+    }
+
+    #[test]
     fn gallery_thumb_filename_is_stable_and_content_addressed() {
         let a = gallery_thumb_filename("aurora", "{}\n");
         let b = gallery_thumb_filename("aurora", "{}\n");
@@ -4259,6 +4402,24 @@ mod tests {
         assert_ne!(a, c, "source changes must change the cache key");
         assert_ne!(a, d, "preset id is part of the filename");
         assert!(a.starts_with("aurora-") && a.ends_with(".png"));
+    }
+
+    #[test]
+    fn gallery_thumbnail_clip_stays_inside_scroll_viewport() {
+        let card = Rect::from_min_size(Vec2::new(16.0, -120.0), Size::new(408.0, 246.0));
+        let viewport = Rect::from_min_size(Vec2::new(0.0, 60.0), Size::new(1280.0, 648.0));
+        // Scrolled above the viewport: clip to the visible portion, not the card.
+        let clip = clipped_rect(Some(viewport), card).expect("visible part");
+        assert_eq!(clip.top(), 60.0);
+        assert_eq!(clip.bottom(), card.bottom());
+        // Inside the viewport: full card rect.
+        let inside = Rect::from_min_size(Vec2::new(16.0, 100.0), Size::new(408.0, 200.0));
+        assert_eq!(clipped_rect(Some(viewport), inside), Some(inside));
+        // Fully scrolled out: nothing drawn.
+        let outside = Rect::from_min_size(Vec2::new(16.0, -300.0), Size::new(408.0, 200.0));
+        assert!(clipped_rect(Some(viewport), outside).is_none());
+        // No inherited clip: own rect.
+        assert_eq!(clipped_rect(None, card), Some(card));
     }
 
     #[test]
@@ -4279,7 +4440,7 @@ mod tests {
 
     #[test]
     fn home_gallery_lists_library_presets_and_click_opens_one() {
-        let theme = compact_theme(Mode::Dark);
+        let theme = design::theme(Mode::Dark);
         let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
         let (mut tree, mut built) = build_home_ui(theme, &shared, ScrollViewState::new());
         let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
@@ -4339,6 +4500,59 @@ mod tests {
             matches!(pending, Some(Request::Preset("aurora"))),
             "expected Aurora preset request, got {pending:?}"
         );
+    }
+
+    #[test]
+    fn scrolled_gallery_cards_do_not_capture_clicks_outside_viewport() {
+        let theme = design::theme(Mode::Dark);
+        let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+        let scroll = ScrollViewState::new();
+        let (mut tree, mut built) = build_home_ui(theme, &shared, scroll.clone());
+        let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
+        igui_ui::layout(&mut tree, viewport);
+        tree.update();
+        if built.scroll.sync(&mut tree) {
+            igui_ui::layout(&mut tree, viewport);
+            tree.update();
+        }
+        // Scroll so the first row of cards lies partly above the scroll viewport.
+        built.scroll.scroll_to(200.0);
+        igui_ui::layout(&mut tree, viewport);
+        if built.scroll.sync(&mut tree) {
+            igui_ui::layout(&mut tree, viewport);
+            tree.update();
+        }
+        // This point is in the top bar / hint area (y=20) but geometrically
+        // inside a scrolled-out card's rect if clipping were ignored.
+        let p = Vec2::new(120.0, 20.0);
+        let _ = igui_ui::route_input(
+            &mut tree,
+            &InputEvent::PointerDown {
+                position: p,
+                button: PointerButton::Left,
+            },
+        );
+        let _ = igui_ui::route_input(
+            &mut tree,
+            &InputEvent::PointerUp {
+                position: p,
+                button: PointerButton::Left,
+            },
+        );
+        let pending = shared.borrow_mut().pending.take();
+        assert!(
+            !matches!(pending, Some(Request::Preset(_))),
+            "clipped-out gallery card must not receive clicks: {pending:?}"
+        );
+    }
+
+    #[test]
+    fn preview_image_rect_stays_inside_preview_area() {
+        let area = Rect::from_min_size(Vec2::new(0.0, 36.0), Size::new(936.0, 660.0));
+        for (cw, ch) in [(3840.0, 2160.0), (1080.0, 1920.0), (1000.0, 1000.0)] {
+            let img = preview_image_rect(area, cw, ch);
+            assert!(area.contains_rect(img), "img {img:?} inside {area:?}");
+        }
     }
 
     #[test]
@@ -4427,7 +4641,7 @@ mod tests {
 
     #[test]
     fn text_layer_inspector_scrolls_to_anchor_at_the_bottom() {
-        let theme = compact_theme(Mode::Dark);
+        let theme = design::theme(Mode::Dark);
         let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
         let scroll = ScrollViewState::new();
         let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
