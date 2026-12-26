@@ -7,6 +7,28 @@ pub type Params = BTreeMap<String, Value>;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Reads a numeric parameter from a project/layer/effect parameter map,
+/// falling back to `default` when the key is absent or not a number.
+pub fn param_f32(params: &Params, key: &str, default: f32) -> f32 {
+    params
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(default)
+}
+
+/// Reads a colour parameter from a parameter map. Both `#rrggbbaa` strings
+/// (the canonical form) and legacy `{ r, g, b, a }` objects are accepted.
+pub fn param_color(params: &Params, key: &str, default: Color) -> Color {
+    match params.get(key) {
+        Some(Value::String(s)) => Color::from_hex(s).unwrap_or(default),
+        Some(Value::Object(_)) => {
+            serde_json::from_value::<Color>(params[key].clone()).unwrap_or(default)
+        }
+        _ => default,
+    }
+}
+
 /// A 2D vector serialized as `{ "x": .., "y": .. }` (same as the original
 /// project's Vector2 dictionaries).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,11 +155,7 @@ impl Effect {
         self.params.insert("enabled".into(), Value::Bool(enabled));
     }
     pub fn f32_param(&self, key: &str, default: f32) -> f32 {
-        self.params
-            .get(key)
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32)
-            .unwrap_or(default)
+        param_f32(&self.params, key, default)
     }
     pub fn set_f32(&mut self, key: &str, value: f32) {
         self.params.insert(key.into(), Value::from(value as f64));
@@ -252,21 +270,11 @@ impl Layer {
     }
 
     pub fn f32_param(&self, key: &str, default: f32) -> f32 {
-        self.shader_params
-            .get(key)
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32)
-            .unwrap_or(default)
+        param_f32(&self.shader_params, key, default)
     }
 
     pub fn color_param(&self, key: &str, default: Color) -> Color {
-        match self.shader_params.get(key) {
-            Some(Value::String(s)) => Color::from_hex(s).unwrap_or(default),
-            Some(Value::Object(_)) => {
-                serde_json::from_value::<Color>(self.shader_params[key].clone()).unwrap_or(default)
-            }
-            _ => default,
-        }
+        param_color(&self.shader_params, key, default)
     }
 
     pub fn set_f32_param(&mut self, key: &str, value: f32) {
@@ -451,18 +459,9 @@ impl Project {
     pub fn sanitize(&mut self) {
         self.canvas.width = self.canvas.width.clamp(16, 16384);
         self.canvas.height = self.canvas.height.clamp(16, 16384);
-        // Exactly one background layer, first.
-        let mut bgs: Vec<Layer> = self
-            .layers
-            .iter()
-            .filter(|l| l.is_background())
-            .cloned()
-            .collect();
-        if bgs.len() > 1 && bgs.len() != self.layers.iter().filter(|l| l.is_background()).count() {
-            bgs.truncate(1);
-        }
-        if !bgs.is_empty() {
-            let first = bgs.remove(0);
+        // Exactly one background layer, the first in the list.
+        if let Some(idx) = self.layers.iter().position(|l| l.is_background()) {
+            let first = self.layers.remove(idx);
             self.layers.retain(|l| !l.is_background());
             self.layers.insert(0, first);
         }
@@ -471,6 +470,7 @@ impl Project {
                 layer.kind = "text".into();
             }
             layer.opacity = layer.opacity.clamp(0.0, 1.0);
+            layer.font_size = layer.font_size.clamp(4, 2048);
         }
     }
 }
@@ -523,5 +523,60 @@ mod tests {
         p.sanitize();
         assert_eq!(p.background_index(), Some(0));
         assert_eq!(p.layers.iter().filter(|l| l.is_background()).count(), 1);
+    }
+
+    #[test]
+    fn sanitize_clamps_out_of_range_values() {
+        let mut p = Project::showcase();
+        p.canvas.width = 4;
+        p.canvas.height = 999_999;
+        p.layers[1].opacity = 4.0;
+        p.layers[1].font_size = 1;
+        p.layers[2].opacity = -1.0;
+        p.layers[2].font_size = 99_999;
+        p.layers[1].kind.clear();
+        p.sanitize();
+        assert_eq!((p.canvas.width, p.canvas.height), (16, 16384));
+        assert_eq!(p.layers[1].opacity, 1.0);
+        assert_eq!(p.layers[1].font_size, 4);
+        assert_eq!(p.layers[2].opacity, 0.0);
+        assert_eq!(p.layers[2].font_size, 2048);
+        assert_eq!(p.layers[1].kind, "text");
+    }
+
+    #[test]
+    fn param_helpers_handle_missing_invalid_and_both_color_forms() {
+        let mut params = Params::new();
+        assert_eq!(param_f32(&params, "scale", 2.5), 2.5);
+        params.insert("scale".into(), Value::from(4.0));
+        assert_eq!(param_f32(&params, "scale", 2.5), 4.0);
+        params.insert("scale".into(), Value::String("nope".into()));
+        assert_eq!(param_f32(&params, "scale", 2.5), 2.5);
+
+        let fallback = Color::new(0.1, 0.2, 0.3, 1.0);
+        let expected = Color::from_hex("#336699ff").unwrap();
+        params.insert("c".into(), Value::String("#336699ff".into()));
+        assert_eq!(param_color(&params, "c", fallback), expected);
+        params.insert(
+            "c".into(),
+            serde_json::json!({ "r": expected.r, "g": expected.g, "b": expected.b, "a": expected.a }),
+        );
+        assert_eq!(param_color(&params, "c", fallback), expected);
+        params.insert("c".into(), Value::String("zzzzzz".into()));
+        assert_eq!(param_color(&params, "c", fallback), fallback);
+        assert_eq!(param_color(&params, "absent", fallback), fallback);
+    }
+
+    #[test]
+    fn from_value_rejects_non_object_and_defaults_missing_version_to_v1_migration() {
+        assert!(Project::from_json_str("[]").is_err());
+        let v1 = Project::from_json_str(
+            r##"{ "canvas": { "width": 100, "height": 50 },
+                  "background": { "type": "solid", "color_a": "#112233ff" } }"##,
+        )
+        .expect("legacy project without layers/version");
+        assert_eq!(v1.version, 2);
+        assert_eq!(v1.background_index(), Some(0));
+        assert_eq!(v1.layers[0].bg_type, "solid");
     }
 }

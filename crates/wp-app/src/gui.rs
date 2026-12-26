@@ -10,7 +10,10 @@ use igui_components::{
     Button, Checkbox, Column, Component, Divider, Flex, Menu, MenuItem, NodeRef, Overlays, Panel,
     Row, ScrollView, ScrollViewState, Text, TextArea, TextInput,
 };
-use igui_core::{Color as IColor, Edges, EventResult, InputEvent, PointerButton, Rect, Size, Vec2};
+use igui_core::{
+    Color as IColor, Edges, EventResult, InputEvent, Key, Modifiers, PointerButton, Rect, Size,
+    Vec2,
+};
 use igui_render::{Paint, PaintContext, TextAlign, TextureId};
 use igui_scene::{SceneChild, SceneTree};
 use igui_theme::{compact_theme, ControlSize, Mode, Theme, Tone};
@@ -122,6 +125,35 @@ const GUIDE_PRESETS: &[(&str, &str, i64, i64)] = &[
     ("custom", "Custom", 0, 0),
 ];
 
+const HISTORY_LIMIT: usize = 100;
+const MERGE_TIMEOUT_MS: u64 = 1500;
+const TEXT_MERGE_TIMEOUT_MS: u64 = 800;
+
+/// Snapshot-based undo/redo for `Project` edits. Edits are detected by diffing
+/// the project against `last` once per frame (`sync_history`), so every mutation
+/// path (inspector controls, sliders, preview drags, text fields, layer actions,
+/// requests) is undoable without per-site bookkeeping. Consecutive changes made
+/// during one pointer gesture or while typing are coalesced into a single step.
+struct History {
+    undo: Vec<Project>,
+    redo: Vec<Project>,
+    last: Project,
+    merge_key: Option<&'static str>,
+    merge_until: Instant,
+}
+
+impl History {
+    fn new(project: &Project) -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last: project.clone(),
+            merge_key: None,
+            merge_until: Instant::now(),
+        }
+    }
+}
+
 struct Shared {
     project: Project,
     selected: usize,
@@ -138,10 +170,15 @@ struct Shared {
     guide: GuideState,
     context_menu: Option<(usize, Vec2)>,
     menu_action: Option<(LayerAction, usize)>,
+    history: History,
+    pointer_down: bool,
+    end_gesture: bool,
+    text_merge_until: Option<Instant>,
 }
 
 impl Shared {
     fn new(project: Project) -> Self {
+        let history = History::new(&project);
         Self {
             project,
             selected: 0,
@@ -158,7 +195,121 @@ impl Shared {
             guide: GuideState::default(),
             context_menu: None,
             menu_action: None,
+            history,
+            pointer_down: false,
+            end_gesture: false,
+            text_merge_until: None,
         }
+    }
+
+    /// Records any project change since the last call as an undo step,
+    /// coalescing continuous edits (pointer gestures / typing).
+    fn sync_history(&mut self, text_changed: bool) {
+        let now = Instant::now();
+        if self.project != self.history.last {
+            let key: Option<&'static str> = if self.pointer_down {
+                Some("pointer")
+            } else if text_changed
+                || self
+                    .text_merge_until
+                    .map(|until| now <= until)
+                    .unwrap_or(false)
+            {
+                Some("text")
+            } else if self.end_gesture
+                && self.history.merge_key == Some("pointer")
+                && now <= self.history.merge_until
+            {
+                Some("pointer")
+            } else {
+                None
+            };
+            let can_merge =
+                key.is_some() && key == self.history.merge_key && now <= self.history.merge_until;
+            if !can_merge {
+                self.history.undo.push(self.history.last.clone());
+                if self.history.undo.len() > HISTORY_LIMIT {
+                    self.history.undo.remove(0);
+                }
+                self.history.redo.clear();
+            }
+            self.history.last = self.project.clone();
+            self.history.merge_key = key;
+            self.history.merge_until = now
+                + std::time::Duration::from_millis(if key == Some("text") {
+                    TEXT_MERGE_TIMEOUT_MS
+                } else {
+                    MERGE_TIMEOUT_MS
+                });
+            if key == Some("text") {
+                self.text_merge_until =
+                    Some(now + std::time::Duration::from_millis(TEXT_MERGE_TIMEOUT_MS));
+            }
+        } else if self.pointer_down && self.history.merge_key == Some("pointer") {
+            self.history.merge_until = now + std::time::Duration::from_millis(MERGE_TIMEOUT_MS);
+        }
+        if self.end_gesture {
+            self.end_gesture = false;
+            self.history.merge_key = None;
+            self.history.merge_until = now;
+        }
+    }
+
+    /// Marks the current project as the history baseline without creating an
+    /// undo step (used for non-user changes such as refreshing device info or
+    /// writing the paused playback time back into the project).
+    fn suppress_history(&mut self) {
+        self.history.last = self.project.clone();
+    }
+
+    fn after_history_step(&mut self) {
+        let len = self.project.layers.len();
+        if len == 0 {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(len - 1);
+        }
+        self.picker = None;
+        self.picker_changed = false;
+        self.drag = None;
+        self.context_menu = None;
+        self.menu_action = None;
+        self.ui_dirty = true;
+        self.render_dirty = true;
+    }
+
+    fn undo(&mut self) -> bool {
+        self.sync_history(false);
+        let Some(prev) = self.history.undo.pop() else {
+            return false;
+        };
+        let current = self.project.clone();
+        self.history.redo.push(current);
+        self.project = prev;
+        self.history.last = self.project.clone();
+        self.history.merge_key = None;
+        self.history.merge_until = Instant::now();
+        self.text_merge_until = None;
+        self.after_history_step();
+        self.status = "Undo".into();
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        self.sync_history(false);
+        let Some(next) = self.history.redo.pop() else {
+            return false;
+        };
+        let current = self.project.clone();
+        self.history.undo.push(current);
+        self.project = next;
+        self.history.last = self.project.clone();
+        self.history.merge_key = None;
+        self.history.merge_until = Instant::now();
+        self.text_merge_until = None;
+        self.after_history_step();
+        self.status = "Redo".into();
+        true
     }
 }
 
@@ -217,6 +368,8 @@ pub struct StudioApp {
     refine_at: Option<Instant>,
     last_preview_area: Rect,
     overlays: Overlays,
+    modifiers: Modifiers,
+    preview_buffer: Vec<u8>,
 }
 
 impl StudioApp {
@@ -235,6 +388,8 @@ impl StudioApp {
             refine_at: None,
             last_preview_area: Rect::ZERO,
             overlays: Overlays::new(theme),
+            modifiers: Modifiers::NONE,
+            preview_buffer: Vec::new(),
         }
     }
 }
@@ -275,7 +430,7 @@ fn preview_size_for(area: Option<Rect>, project: &Project, dpr: f32, max_dim: u3
 fn heavy_background(project: &Project) -> bool {
     project
         .background_layer()
-        .map(|b| normalize_background_shader(&b.shader_path) == "nebula")
+        .map(|b| background_def(normalize_background_shader(&b.shader_path)).heavy)
         .unwrap_or(false)
 }
 
@@ -763,6 +918,7 @@ fn cycle_row(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn slider_row(
     theme: &'static dyn Theme,
     label: &str,
@@ -1033,6 +1189,7 @@ fn build_ui(
                 if let Some(bg) = s.project.background_layer_mut() {
                     bg.set_f32_param("time", t);
                 }
+                s.suppress_history();
             } else {
                 let t = s
                     .project
@@ -1047,6 +1204,25 @@ fn build_ui(
             }
             s.ui_dirty = true;
             s.render_dirty = true;
+        }),
+    );
+
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(theme, icons::UNDO, None).on_click(move |_, _| {
+            let mut s = sh.borrow_mut();
+            if !s.undo() {
+                s.status = "Nothing to undo".into();
+            }
+        }),
+    );
+    let sh = shared.clone();
+    header_buttons.push(
+        IconButton::new(theme, icons::REDO, None).on_click(move |_, _| {
+            let mut s = sh.borrow_mut();
+            if !s.redo() {
+                s.status = "Nothing to redo".into();
+            }
         }),
     );
 
@@ -2105,21 +2281,20 @@ fn apply_layer_action(shared: &Rc<RefCell<Shared>>, action: LayerAction, idx: us
     } else {
         0
     };
-    let new_selected;
-    match action {
+    let new_selected = match action {
         LayerAction::BringForward => {
             if idx + 1 >= len {
                 return;
             }
             s.project.layers.swap(idx, idx + 1);
-            new_selected = idx + 1;
+            idx + 1
         }
         LayerAction::SendBackward => {
             if idx <= min_idx {
                 return;
             }
             s.project.layers.swap(idx, idx - 1);
-            new_selected = idx - 1;
+            idx - 1
         }
         LayerAction::BringToFront => {
             if idx + 1 >= len {
@@ -2127,7 +2302,7 @@ fn apply_layer_action(shared: &Rc<RefCell<Shared>>, action: LayerAction, idx: us
             }
             let layer = s.project.layers.remove(idx);
             s.project.layers.push(layer);
-            new_selected = s.project.layers.len() - 1;
+            s.project.layers.len() - 1
         }
         LayerAction::SendToBack => {
             if idx <= min_idx {
@@ -2135,20 +2310,20 @@ fn apply_layer_action(shared: &Rc<RefCell<Shared>>, action: LayerAction, idx: us
             }
             let layer = s.project.layers.remove(idx);
             s.project.layers.insert(min_idx, layer);
-            new_selected = min_idx;
+            min_idx
         }
         LayerAction::Duplicate => {
             let mut copy = s.project.layers[idx].clone();
             copy.position.x += 0.03;
             copy.position.y += 0.03;
             s.project.layers.insert(idx + 1, copy);
-            new_selected = idx + 1;
+            idx + 1
         }
         LayerAction::Delete => {
             s.project.layers.remove(idx);
-            new_selected = idx.min(s.project.layers.len().saturating_sub(1));
+            idx.min(s.project.layers.len().saturating_sub(1))
         }
-    }
+    };
     s.selected = new_selected;
     s.picker = None;
     s.ui_dirty = true;
@@ -2171,6 +2346,20 @@ fn drain_menu_action(shared: &Rc<RefCell<Shared>>) -> bool {
 // ---------------------------------------------------------------------------
 
 impl StudioApp {
+    fn do_undo(&mut self) {
+        let mut s = self.shared.borrow_mut();
+        if !s.undo() {
+            s.status = "Nothing to undo".into();
+        }
+    }
+
+    fn do_redo(&mut self) {
+        let mut s = self.shared.borrow_mut();
+        if !s.redo() {
+            s.status = "Nothing to redo".into();
+        }
+    }
+
     fn open_context_menu(&mut self, idx: usize, pos: Vec2) {
         let (can_forward, can_backward, can_front, can_back, can_dup, is_bg) = {
             let s = self.shared.borrow();
@@ -2250,8 +2439,13 @@ impl StudioApp {
             .built
             .as_ref()
             .map(|b| b.scroll.clone())
-            .unwrap_or_else(ScrollViewState::new);
-        let (mut tree, built) = build_ui(self.theme, &self.shared, scroll_state);
+            .unwrap_or_default();
+        let prev_offset = self
+            .built
+            .as_ref()
+            .map(|b| b.scroll.offset())
+            .unwrap_or(0.0);
+        let (mut tree, mut built) = build_ui(self.theme, &self.shared, scroll_state);
         if let Some(m) = measurer {
             igui_ui::set_text_measurer(&mut tree, m.clone());
             self.overlays.set_text_measurer(m);
@@ -2259,6 +2453,14 @@ impl StudioApp {
         if let Some(cb) = clipboard {
             igui_ui::set_clipboard(&mut tree, cb.clone());
             self.overlays.set_clipboard(cb);
+        }
+        // The inspector content height depends on the selected layer/type and
+        // shader params. ScrollViewState pins the measured content height, so a
+        // rebuilt tree must be re-measured or taller panels (e.g. text layers)
+        // cannot scroll all the way to the bottom. Keep the current offset.
+        built.scroll.invalidate(&mut tree);
+        if prev_offset > 0.0 {
+            built.scroll.scroll_to(prev_offset);
         }
         self.tree = tree;
         self.built = Some(built);
@@ -2391,7 +2593,12 @@ impl StudioApp {
     fn export_to(&mut self, path: &std::path::Path) -> bool {
         let mut project = self.shared.borrow().project.clone();
         wp_assets::refresh_device_info_layers(&mut project);
-        self.shared.borrow_mut().project = project.clone();
+        {
+            let mut s = self.shared.borrow_mut();
+            s.project = project.clone();
+            // Device info refresh is not a user edit: keep it out of undo.
+            s.suppress_history();
+        }
         let (w, h) = (
             project.canvas.width.max(1) as u32,
             project.canvas.height.max(1) as u32,
@@ -2487,21 +2694,23 @@ impl StudioApp {
         }
 
         let time_override = if playing { Some(time) } else { None };
-        let result = self
-            .compositor
-            .as_mut()
-            .unwrap()
-            .render(&project, pw, ph, time_override);
+        let result = self.compositor.as_mut().unwrap().render_into(
+            &project,
+            pw,
+            ph,
+            time_override,
+            &mut self.preview_buffer,
+        );
         match result {
-            Ok(out) => {
+            Ok(report) => {
                 if let Some(backend) = backend.as_ref() {
                     let mut b = backend.borrow_mut();
-                    let _ = b.update_texture(PREVIEW_TEX, pw, ph, &out.rgba);
+                    let _ = b.update_texture(PREVIEW_TEX, pw, ph, &self.preview_buffer);
                 }
                 self.preview_ready = true;
                 self.preview_tex_size = (pw, ph);
-                if !out.errors.is_empty() {
-                    self.shared.borrow_mut().status = format!("⚠ {}", out.errors.join(" · "));
+                if !report.errors.is_empty() {
+                    self.shared.borrow_mut().status = format!("⚠ {}", report.errors.join(" · "));
                 }
             }
             Err(e) => {
@@ -2733,6 +2942,41 @@ impl AppLogic for StudioApp {
     }
 
     fn event(&mut self, _ctx: &EventContext<'_>, event: &InputEvent) -> EventResult {
+        if let InputEvent::ModifiersChanged(modifiers) = event {
+            self.modifiers = *modifiers;
+        }
+        // Track pointer gestures so continuous drags (preview transform, sliders,
+        // colour picker) coalesce into a single undo step.
+        match event {
+            InputEvent::PointerDown { .. } => {
+                self.shared.borrow_mut().pointer_down = true;
+            }
+            InputEvent::PointerUp { .. } => {
+                let mut s = self.shared.borrow_mut();
+                s.pointer_down = false;
+                s.end_gesture = true;
+            }
+            _ => {}
+        }
+        // Undo / Redo shortcuts: Cmd/Ctrl+Z, Shift+Cmd/Ctrl+Z, Ctrl+Y.
+        if let InputEvent::KeyDown {
+            key: Key::Character(ch),
+        } = event
+        {
+            let cmd = self.modifiers.meta || self.modifiers.ctrl;
+            if cmd && matches!(ch, 'z' | 'Z') {
+                if self.modifiers.shift {
+                    self.do_redo();
+                } else {
+                    self.do_undo();
+                }
+                return EventResult::Handled;
+            }
+            if cmd && matches!(ch, 'y' | 'Y') {
+                self.do_redo();
+                return EventResult::Handled;
+            }
+        }
         if self.overlays.handle_input(event).is_handled() {
             return EventResult::Handled;
         }
@@ -2818,6 +3062,7 @@ impl AppLogic for StudioApp {
 
         // 1. Drain live text-field edits into the project.
         let mut changed_lasts: Vec<(usize, String)> = Vec::new();
+        let mut text_changed = false;
         if let Some(built) = self.built.as_ref() {
             for (i, binding) in built.bindings.iter().enumerate() {
                 let current = binding.editor.borrow().text().to_string();
@@ -2825,6 +3070,7 @@ impl AppLogic for StudioApp {
                     let mut s = self.shared.borrow_mut();
                     if apply_text_target(&mut s, &binding.target, &current) {
                         s.render_dirty = true;
+                        text_changed = true;
                     }
                     changed_lasts.push((i, current));
                 }
@@ -2866,6 +3112,10 @@ impl AppLogic for StudioApp {
         if drain_menu_action(&self.shared) {
             self.overlays.close_all();
         }
+
+        // 3c. Record project changes (from this frame's events and update) as
+        // one undo step, coalescing continuous gestures / typing.
+        self.shared.borrow_mut().sync_history(text_changed);
 
         // 4. Structural rebuild.
         let ui_dirty = self.shared.borrow().ui_dirty;
@@ -3421,5 +3671,229 @@ mod tests {
         assert!(apply_text_target(&mut ch, &TextTarget::GuideW, "2560"));
         assert_eq!(ch.guide.preset, "custom");
         assert_eq!(ch.guide.custom_w, 2560);
+    }
+
+    #[test]
+    fn undo_redo_restores_project_and_new_edit_clears_redo() {
+        let mut s = Shared::new(Project::showcase());
+        s.project.layers[1].text = "EDIT 1".into();
+        s.sync_history(false);
+        s.project.layers[1].text = "EDIT 2".into();
+        s.sync_history(false);
+
+        assert!(s.undo());
+        assert_eq!(s.project.layers[1].text, "EDIT 1");
+        assert_eq!(s.status, "Undo");
+        assert!(s.undo());
+        assert_eq!(s.project.layers[1].text, "WALLPAPER\nSTUDIO");
+        assert!(!s.undo(), "nothing left to undo");
+
+        assert!(s.redo());
+        assert_eq!(s.project.layers[1].text, "EDIT 1");
+        assert_eq!(s.status, "Redo");
+
+        // A new edit clears the redo stack.
+        s.project.layers[1].text = "EDIT 3".into();
+        s.sync_history(false);
+        assert!(!s.redo());
+        assert!(s.undo());
+        assert_eq!(s.project.layers[1].text, "EDIT 1");
+    }
+
+    #[test]
+    fn continuous_pointer_gesture_coalesces_into_one_undo_step() {
+        let mut s = Shared::new(Project::showcase());
+        s.pointer_down = true;
+        for i in 0..5 {
+            s.project.layers[1].position.x = 0.1 * (i + 1) as f32;
+            s.sync_history(false);
+        }
+        // Pointer release plus one last move in the same frame.
+        s.pointer_down = false;
+        s.end_gesture = true;
+        s.project.layers[1].position.x = 0.9;
+        s.sync_history(false);
+
+        assert!(s.undo());
+        assert_eq!(s.project.layers[1].position.x, 0.5);
+        assert!(!s.undo(), "whole gesture is a single undo step");
+    }
+
+    #[test]
+    fn typing_coalesces_and_pause_starts_new_step() {
+        let mut s = Shared::new(Project::showcase());
+        s.project.layers[1].text = "A".into();
+        s.sync_history(true);
+        s.project.layers[1].text = "AB".into();
+        s.sync_history(true);
+        // Simulate an idle pause longer than the text merge timeout.
+        s.text_merge_until = Some(Instant::now() - std::time::Duration::from_millis(1));
+        s.project.layers[1].text = "ABC".into();
+        s.sync_history(false);
+
+        assert!(s.undo());
+        assert_eq!(s.project.layers[1].text, "AB");
+        assert!(s.undo());
+        assert_eq!(s.project.layers[1].text, "WALLPAPER\nSTUDIO");
+    }
+
+    #[test]
+    fn discrete_actions_are_separate_undo_steps() {
+        let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+        let start = shared
+            .borrow()
+            .project
+            .background_layer()
+            .unwrap()
+            .shader_path
+            .clone();
+        shift_bg_shader(&shared, 1);
+        shared.borrow_mut().sync_history(false);
+        let after_one = shared
+            .borrow()
+            .project
+            .background_layer()
+            .unwrap()
+            .shader_path
+            .clone();
+        shift_bg_shader(&shared, 1);
+        shared.borrow_mut().sync_history(false);
+        let after_two = shared
+            .borrow()
+            .project
+            .background_layer()
+            .unwrap()
+            .shader_path
+            .clone();
+        assert_ne!(start, after_one);
+        assert_ne!(after_one, after_two);
+
+        {
+            let mut s = shared.borrow_mut();
+            assert!(s.undo());
+            assert_eq!(s.project.background_layer().unwrap().shader_path, after_one);
+            assert!(s.undo());
+            assert_eq!(s.project.background_layer().unwrap().shader_path, start);
+        }
+    }
+
+    #[test]
+    fn layer_actions_round_trip_through_undo_and_clamp_selection() {
+        let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+        let before = shared.borrow().project.layers.len();
+        apply_layer_action(&shared, LayerAction::Delete, 2);
+        shared.borrow_mut().sync_history(false);
+        assert_eq!(shared.borrow().project.layers.len(), before - 1);
+        {
+            let mut s = shared.borrow_mut();
+            s.selected = 1;
+            assert!(s.undo());
+            assert_eq!(s.project.layers.len(), before);
+            assert!(s.selected < s.project.layers.len());
+        }
+    }
+
+    #[test]
+    fn suppressed_changes_do_not_create_undo_steps() {
+        let mut s = Shared::new(Project::showcase());
+        // Non-user change (e.g. device info refresh) on a clean project.
+        s.project.layers[1].text = "DEVICE".into();
+        s.suppress_history();
+        s.sync_history(false);
+        assert!(!s.undo());
+
+        // User edit followed by a suppressed change: undo restores the pre-edit state.
+        let mut s = Shared::new(Project::showcase());
+        s.project.layers[1].text = "USER".into();
+        s.sync_history(false);
+        s.project.layers[1].text = "DEVICE".into();
+        s.suppress_history();
+        s.sync_history(false);
+        assert!(s.undo());
+        assert_eq!(s.project.layers[1].text, "WALLPAPER\nSTUDIO");
+    }
+
+    #[test]
+    fn text_layer_inspector_scrolls_to_anchor_at_the_bottom() {
+        let theme = compact_theme(Mode::Dark);
+        let shared = Rc::new(RefCell::new(Shared::new(Project::showcase())));
+        let scroll = ScrollViewState::new();
+        let viewport = ViewportSize::new(Size::new(1280.0, 708.0));
+
+        // First build: background layer selected (short inspector).
+        let (mut tree, mut built) = build_ui(theme, &shared, scroll.clone());
+        igui_ui::layout(&mut tree, viewport);
+        tree.update();
+        if built.scroll.sync(&mut tree) {
+            igui_ui::layout(&mut tree, viewport);
+            tree.update();
+        }
+        let bg_content_height = built.scroll.content_height();
+
+        // Rebuild with a text layer selected (longer inspector).
+        shared.borrow_mut().selected = 1;
+        let prev_offset = built.scroll.offset();
+        let (mut tree2, mut built2) = build_ui(theme, &shared, scroll.clone());
+        built2.scroll.invalidate(&mut tree2);
+        if prev_offset > 0.0 {
+            built2.scroll.scroll_to(prev_offset);
+        }
+        igui_ui::layout(&mut tree2, viewport);
+        tree2.update();
+        if built2.scroll.sync(&mut tree2) {
+            igui_ui::layout(&mut tree2, viewport);
+            tree2.update();
+        }
+        let text_content_height = built2.scroll.content_height();
+        assert!(
+            text_content_height > bg_content_height,
+            "text inspector should be taller than background inspector ({text_content_height} vs {bg_content_height})"
+        );
+        assert!(
+            built2.scroll.max_offset() > 0.0,
+            "text inspector content overflows and must scroll"
+        );
+
+        // Scroll all the way to the bottom; the bottom anchor grid must be
+        // visible inside the viewport.
+        let max = built2.scroll.max_offset();
+        built2.scroll.scroll_to(max);
+        igui_ui::layout(&mut tree2, viewport);
+        if built2.scroll.sync(&mut tree2) {
+            igui_ui::layout(&mut tree2, viewport);
+            tree2.update();
+        }
+        let viewport_rect = tree2
+            .data::<Control>(tree2.children(tree2.root()).unwrap()[0])
+            .map(|c| c.data.rect)
+            .unwrap_or(Rect::from_min_size(Vec2::ZERO, Size::new(1280.0, 708.0)));
+        // Find the "Align to canvas" label and the second 3x3 grid below it.
+        let mut align_label: Option<Rect> = None;
+        for id in tree2.iter().collect::<Vec<_>>() {
+            if let Some(c) = tree2.data::<Control>(id) {
+                if c.content.as_ref().and_then(|content| content.as_text())
+                    == Some("Align to canvas")
+                {
+                    align_label = Some(c.data.rect);
+                    break;
+                }
+            }
+        }
+        let label_rect = align_label.expect("Align to canvas label exists");
+        assert!(
+            label_rect.top() >= 0.0 && label_rect.bottom() <= viewport_rect.size.height,
+            "anchor section must be visible after scrolling to bottom: label {label_rect:?} in viewport {viewport_rect:?}"
+        );
+        assert!(built2.scroll.offset() >= max - 0.5, "offset reached bottom");
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut s = Shared::new(Project::showcase());
+        for i in 0..(HISTORY_LIMIT + 5) {
+            s.project.layers[1].font_size = 10 + i as i64;
+            s.sync_history(false);
+        }
+        assert_eq!(s.history.undo.len(), HISTORY_LIMIT);
     }
 }

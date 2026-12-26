@@ -8,7 +8,7 @@ pub mod project;
 pub mod shaders;
 
 pub use color::Color;
-pub use project::{Canvas, Effect, Layer, Params, Project, Vec2};
+pub use project::{param_color, param_f32, Canvas, Effect, Layer, Params, Project, Vec2};
 pub use shaders::{
     background_shaders, global_shaders, layer_shaders, ParamDef, ParamKind, ShaderDef,
 };

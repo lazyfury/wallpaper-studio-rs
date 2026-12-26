@@ -1,5 +1,8 @@
 //! Inline SVG icon set (24×24 stroke icons, Lucide-style, ISC-compatible
 //! geometry). Drawn through `igui_svg`, so icons stay vector-crisp at any DPI.
+//!
+//! Not every icon in the set is used by the current UI yet.
+#![allow(dead_code)]
 
 macro_rules! icon {
     ($name:ident, $body:expr) => {
@@ -12,6 +15,14 @@ macro_rules! icon {
 }
 
 icon!(PLAY, r##"<polygon points="6 3 20 12 6 21 6 3"/>"##);
+icon!(
+    UNDO,
+    r##"<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>"##
+);
+icon!(
+    REDO,
+    r##"<path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/>"##
+);
 icon!(
     PAUSE,
     r##"<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>"##

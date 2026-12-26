@@ -13,7 +13,8 @@ schema v2 format (and v1 files are migrated automatically).
 ## Features
 
 - **Procedural background shaders** (WGSL): gradient (solid / linear / radial),
-  mesh gradient, aurora, dots, stripes, nebula (with `time` + `brightness`).
+  mesh gradient, aurora, dots, stripes, nebula (`time` + `brightness`), conic
+  gradient, waves, grid, starfield (animated via deterministic `time`).
 - **Layers**
   - image / logo: PNG, JPEG, WebP, SVG (including embedded `svg_source`)
   - multi-line text: system fonts with lazy CJK fallback, custom font path,
@@ -21,9 +22,11 @@ schema v2 format (and v1 files are migrated automatically).
   - Device Info layer (neofetch-style, refreshed before export)
 - **Transforms & fit**: normalized position, scale, rotation, pivot `anchor`,
   opacity, fit modes (`custom / fit / fill / stretch / center / keep_aspect`).
-- **Per-layer shaders**: `text_outline`, `text_glow`, `text_gradient_fill`.
-- **Global shaders & effects**: `post_processing` (noise / grain / vignette)
-  and `duotone`.
+- **Per-layer shaders**: `text_outline`, `text_glow`, `text_gradient_fill`,
+  `drop_shadow`, `gradient_map`, `color_adjust`.
+- **Global shaders & effects**: `post_processing` (noise / grain / vignette),
+  `duotone`, `color_grading` (brightness / contrast / saturation / temperature /
+  tint), `chromatic_aberration`.
 - **Editor** (igui, compact theme, SVG icon buttons from `igui_svg`)
   - live preview, layer list, inspector with sliders
   - hex colour inputs with swatches and an inline **HSV colour picker**
@@ -34,6 +37,8 @@ schema v2 format (and v1 files are migrated automatically).
     rotation handle
   - play/pause `time` preview (fixed 30 fps step, deterministic export)
   - presets, open/save project
+  - undo / redo (`⌘Z` / `⇧⌘Z`, or `Ctrl+Z` / `Ctrl+Y`) with snapshot history;
+    continuous drags, slider moves and typing coalesce into one undo step
 - **Device Guide** (preview-only reference frame, never exported, never crops or
   resizes the canvas)
   - device presets (`This Display`, 16:9 … 5K, MacBook Air/Pro, iPad, iPhone)
@@ -88,6 +93,7 @@ cargo run --release -p wp_app --bin wallpaper-studio -- [--project file.wallpape
 # render a project (or built-in preset) headlessly to PNG/JPEG
 cargo run --release -p wp_app --bin wallpaper-studio -- render presets/showcase.json out.png
 cargo run --release -p wp_app --bin wallpaper-studio -- render preset:showcase out.jpg --width 2560 --height 1440
+cargo run --release -p wp_app --bin wallpaper-studio -- render preset:showcase out.png --time 2.5
 
 # print device info text
 cargo run --release -p wp_app --bin wallpaper-studio -- info
@@ -95,7 +101,7 @@ cargo run --release -p wp_app --bin wallpaper-studio -- info
 # set a macOS desktop wallpaper
 cargo run --release -p wp_app --bin wallpaper-studio -- set-wallpaper out.png
 
-# headless smoke test (presets, all background shaders, determinism, v1 migration)
+# headless smoke test (presets, all background/layer/global shaders, determinism, v1 migration)
 cargo run --release -p wp_app --bin wallpaper-studio -- --selfcheck
 ```
 
@@ -103,7 +109,7 @@ cargo run --release -p wp_app --bin wallpaper-studio -- --selfcheck
 
 | Area | Action |
 |---|---|
-| Header | `Demo` / `Dark` / `Light` presets, `Open` / `Save`, `PNG` / `JPG` export, `Wallpaper` (set desktop), `Play` / `Pause` |
+| Header | `Demo` / `Dark` / `Light` presets, `Open` / `Save`, `PNG` / `JPG` export, `Wallpaper` (set desktop), `Play` / `Pause`, icon-only `Undo` / `Redo` (`⌘Z`, `⇧⌘Z`, `Ctrl+Z`, `Ctrl+Y`) |
 | Preview | Click a layer to select, drag to move, drag a corner handle to scale around the anchor, drag the top handle to rotate, right-click a layer for the layer menu |
 | Layers | Click a row to select; right-click a row for Bring Forward / Send Backward / Bring to Front / Send to Back / Duplicate / Delete Layer (disabled for the background); `BG` `Text` `Logo` `Image` add buttons |
 | Inspector | Canvas resolution (`Canvas → Display (HD)` physical pixels), Device Guide, layer properties / shader, background shader / type / colours / params, global shader & effects; scroll with wheel/trackpad |
@@ -138,15 +144,20 @@ top of `crates/wp-render/src/shaders.wgsl`).
 
 - **Idle is event-driven**: after the initial frames the app blocks in the winit
   event loop (`0% CPU`, `0` power in `top`, flat CPU time).
-- **Preview rendering** (`cargo run --release -p wp_app --example perf`):
-  showcase 1752×986 ≈ 3 ms, 900×506 ≈ 1.5 ms; nebula fast pass ≈ 9–11 ms, full
-  1752×986 ≈ 31 ms.
+- **Preview rendering** (`cargo run --release -p wp_app --example perf`,
+  end-to-end render + readback into a reused buffer, median): showcase 1752×986
+  ≈ 1.6 ms, 900×506 ≈ 1.5 ms, 4K export ≈ 5 ms; nebula fast pass ≈ 10 ms, full
+  1752×986 ≈ 30–38 ms, 4K export ≈ 194 ms. Budgets, baselines and optimization
+  goals are tracked in [`docs/performance.md`](docs/performance.md).
 - **Progressive preview**: heavy shaders (nebula) and playback use a 900 px pass
   immediately and refine to the preview area's physical DPI after ~110 ms idle;
   other shaders render sharp immediately.
 - **Caches**
-  - layer textures are keyed and checked *before* rasterization, with an LRU cap
-    of 24 GPU textures
+  - layer textures (and their bind groups) are keyed and checked *before*
+    rasterization, with an LRU cap of 24 GPU textures
+  - GPU resources are pooled and reused across frames: one dynamic-offset
+    uniform arena, pooled per-layer vertex buffers, cached texture bind groups
+    and a persistent readback buffer (`Compositor::render_into`)
   - text font sets are cached per thread; fallback faces (CJK/symbols) load
     lazily with `ab_glyph`
   - render targets and the readback buffer are reused across frames
@@ -158,7 +169,9 @@ top of `crates/wp-render/src/shaders.wgsl`).
 ```bash
 cargo test --workspace          # pure/UI tests, no GPU needed
 cargo run --release -p wp_app --bin wallpaper-studio -- --selfcheck   # GPU smoke test
-cargo run --release -p wp_app --example perf                          # render timings
+cargo run --release -p wp_app --example perf                          # render timings + budgets/goals
+cargo run --release -p wp_app --example perf -- --check               # fail on budget regression
+cargo run --release -p wp_app --example perf -- --json                # machine-readable output
 cargo fmt --all -- --check
 ```
 
@@ -173,6 +186,12 @@ cargo fmt --all -- --check
 - Interactive preview transfers pixels through CPU readback (only when the
   preview changes).
 - Device Guide is preview-only; it is not part of exported images.
+- `drop_shadow`, `text_outline`, `text_glow` are single-pass shaders sampled in
+  UV space. Text layers get automatic padding for them; image/logo layers are not
+  padded yet, so large offsets/radii can clip at the layer texture edge. A
+  multi-pass/padded layer pipeline is planned for a later stage.
+- New shader categories and remaining extension work are tracked in
+  [`docs/shader-expansion.md`](docs/shader-expansion.md).
 
 ## Credits & license
 

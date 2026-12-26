@@ -10,11 +10,78 @@ fn usage() {
          \n\
          usage:\n\
          \u{20} wallpaper-studio [--project <file.json>]     launch the editor\n\
-         \u{20} wallpaper-studio render <project.json|preset:NAME> <out.png|jpg> [--width W] [--height H]\n\
+         \u{20} wallpaper-studio render <project.json|preset:NAME> <out.png|jpg> [--width W] [--height H] [--time T]\n\
          \u{20} wallpaper-studio info                        print device info\n\
          \u{20} wallpaper-studio set-wallpaper <image>       set the macOS desktop wallpaper\n\
-         \u{20} wallpaper-studio --selfcheck                headless renderer smoke test"
+         \u{20} wallpaper-studio --selfcheck                headless renderer smoke test\n\
+         \u{20} wallpaper-studio --version                  print version"
     );
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RenderOptions {
+    width: Option<u32>,
+    height: Option<u32>,
+    time: Option<f32>,
+}
+
+/// Parses `render <src> <out> [flags]` arguments strictly: unknown flags and
+/// malformed values are errors instead of being silently ignored.
+fn parse_render_args(args: &[String]) -> Result<(String, String, RenderOptions), String> {
+    if args.len() < 2 {
+        return Err("render needs <project.json|preset:NAME> and <out.png|jpg>".into());
+    }
+    let src = args[0].clone();
+    let out = args[1].clone();
+    let mut opts = RenderOptions {
+        width: None,
+        height: None,
+        time: None,
+    };
+    let mut i = 2;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "--width" | "--height" | "--time" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                match flag {
+                    "--width" => {
+                        let v: u32 = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --width value {raw:?}"))?;
+                        if v == 0 {
+                            return Err("--width must be at least 1".into());
+                        }
+                        opts.width = Some(v);
+                    }
+                    "--height" => {
+                        let v: u32 = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --height value {raw:?}"))?;
+                        if v == 0 {
+                            return Err("--height must be at least 1".into());
+                        }
+                        opts.height = Some(v);
+                    }
+                    "--time" => {
+                        let v: f32 = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --time value {raw:?}"))?;
+                        if !v.is_finite() {
+                            return Err("--time must be a finite number".into());
+                        }
+                        opts.time = Some(v);
+                    }
+                    _ => unreachable!(),
+                }
+                i += 2;
+            }
+            other => return Err(format!("unknown render option {other:?}")),
+        }
+    }
+    Ok((src, out, opts))
 }
 
 fn render_project(
@@ -22,9 +89,10 @@ fn render_project(
     out: &str,
     width: u32,
     height: u32,
+    time: Option<f32>,
     compositor: &mut wp_render::Compositor,
 ) -> Result<(), String> {
-    let result = compositor.render(project, width, height, None)?;
+    let result = compositor.render(project, width, height, time)?;
     for e in &result.errors {
         eprintln!("warning: {e}");
     }
@@ -33,6 +101,7 @@ fn render_project(
     Ok(())
 }
 
+#[allow(clippy::chunks_exact_to_as_chunks)] // slice::as_chunks needs Rust 1.88 (MSRV 1.85)
 fn selfcheck() -> Result<(), String> {
     let mut comp = wp_render::Compositor::new_headless()?;
     // 1. Every preset must load and render non-empty pixels.
@@ -89,6 +158,36 @@ fn selfcheck() -> Result<(), String> {
         }
         println!("ok shader {}", def.id);
     }
+    // 4. All layer shaders render on a text layer.
+    for def in wp_core::shaders::layer_shaders() {
+        let mut proj = wp_core::Project::showcase();
+        if let Some(layer) = proj.layers.iter_mut().find(|l| l.kind == "text") {
+            layer.shader_path = if def.id == wp_core::shaders::NO_SHADER {
+                String::new()
+            } else {
+                format!("res://shaders/{}.gdshader", def.id)
+            };
+        }
+        let out = comp
+            .render(&proj, 320, 180, None)
+            .map_err(|e| format!("layer {}: {e}", def.id))?;
+        if !out.errors.is_empty() {
+            return Err(format!("layer {}: {}", def.id, out.errors.join("; ")));
+        }
+        println!("ok layer shader {}", def.id);
+    }
+    // 5. All global shaders render.
+    for def in wp_core::shaders::global_shaders() {
+        let mut proj = wp_core::Project::showcase();
+        proj.global_shader = format!("res://shaders/{}.gdshader", def.id);
+        let out = comp
+            .render(&proj, 320, 180, None)
+            .map_err(|e| format!("global {}: {e}", def.id))?;
+        if !out.errors.is_empty() {
+            return Err(format!("global {}: {}", def.id, out.errors.join("; ")));
+        }
+        println!("ok global shader {}", def.id);
+    }
     println!("selfcheck passed");
     Ok(())
 }
@@ -97,16 +196,18 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("render") => {
-            if args.len() < 3 {
-                usage();
-                exit(2);
-            }
-            let src = &args[1];
-            let out = &args[2];
-            let project = if src.starts_with("preset:") {
-                wp_core::presets::load_named(&src["preset:".len()..])
+            let (src, out, opts) = match parse_render_args(&args[1..]) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    usage();
+                    exit(2);
+                }
+            };
+            let project = if let Some(name) = src.strip_prefix("preset:") {
+                wp_core::presets::load_named(name)
             } else {
-                std::fs::read_to_string(src)
+                std::fs::read_to_string(&src)
                     .map_err(|e| format!("read {src}: {e}"))
                     .and_then(|s| wp_core::Project::from_json_str(&s))
             };
@@ -117,17 +218,8 @@ fn main() {
                     exit(1);
                 }
             };
-            let mut width = project.canvas.width as u32;
-            let mut height = project.canvas.height as u32;
-            let mut i = 3;
-            while i + 1 < args.len() {
-                match args[i].as_str() {
-                    "--width" => width = args[i + 1].parse().unwrap_or(width),
-                    "--height" => height = args[i + 1].parse().unwrap_or(height),
-                    _ => {}
-                }
-                i += 2;
-            }
+            let width = opts.width.unwrap_or(project.canvas.width as u32);
+            let height = opts.height.unwrap_or(project.canvas.height as u32);
             wp_assets::refresh_device_info_layers(&mut project);
             let mut comp = match wp_render::Compositor::new_headless() {
                 Ok(c) => c,
@@ -136,7 +228,7 @@ fn main() {
                     exit(1);
                 }
             };
-            if let Err(e) = render_project(&project, out, width, height, &mut comp) {
+            if let Err(e) = render_project(&project, &out, width, height, opts.time, &mut comp) {
                 eprintln!("error: {e}");
                 exit(1);
             }
@@ -162,15 +254,22 @@ fn main() {
                 exit(1);
             }
         },
+        Some("--version") | Some("-V") => {
+            println!("wallpaper-studio {}", env!("CARGO_PKG_VERSION"))
+        }
         Some("-h") | Some("--help") => usage(),
         _ => {
             // Launch the editor; optional --project <path>.
             let mut project = wp_core::Project::showcase();
             let mut i = 0;
             while i < args.len() {
-                if args[i] == "--project" && i + 1 < args.len() {
-                    match std::fs::read_to_string(&args[i + 1])
-                        .map_err(|e| format!("read {}: {e}", args[i + 1]))
+                if args[i] == "--project" {
+                    let Some(path) = args.get(i + 1) else {
+                        eprintln!("error: --project requires a path");
+                        exit(2);
+                    };
+                    match std::fs::read_to_string(path)
+                        .map_err(|e| format!("read {path}: {e}"))
                         .and_then(|s| wp_core::Project::from_json_str(&s))
                     {
                         Ok(mut p) => {
@@ -188,5 +287,58 @@ fn main() {
             }
             gui::run(project);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn render_args_defaults_are_none() {
+        let (src, out, opts) = parse_render_args(&args(&["a.json", "out.png"])).unwrap();
+        assert_eq!(src, "a.json");
+        assert_eq!(out, "out.png");
+        assert_eq!(
+            opts,
+            RenderOptions {
+                width: None,
+                height: None,
+                time: None,
+            }
+        );
+    }
+
+    #[test]
+    fn render_args_accept_all_flags_in_any_order() {
+        let (_, _, opts) = parse_render_args(&args(&[
+            "preset:showcase",
+            "out.jpg",
+            "--time",
+            "2.5",
+            "--width",
+            "2560",
+            "--height",
+            "1440",
+        ]))
+        .unwrap();
+        assert_eq!(opts.width, Some(2560));
+        assert_eq!(opts.height, Some(1440));
+        assert_eq!(opts.time, Some(2.5));
+    }
+
+    #[test]
+    fn render_args_reject_missing_unknown_and_malformed_values() {
+        assert!(parse_render_args(&args(&["only.json"])).is_err());
+        assert!(parse_render_args(&args(&["a.json", "out.png", "--bogus"])).is_err());
+        assert!(parse_render_args(&args(&["a.json", "out.png", "--width"])).is_err());
+        assert!(parse_render_args(&args(&["a.json", "out.png", "--width", "x"])).is_err());
+        assert!(parse_render_args(&args(&["a.json", "out.png", "--height", "0"])).is_err());
+        assert!(parse_render_args(&args(&["a.json", "out.png", "--time", "NaN"])).is_err());
+        assert!(parse_render_args(&args(&["a.json", "out.png", "--width", "-4"])).is_err());
     }
 }

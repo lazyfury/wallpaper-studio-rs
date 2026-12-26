@@ -1,75 +1,49 @@
 //! wgpu wallpaper compositor: background shader pass -> layer compositing pass
 //! -> global post-processing pass, with offscreen readback for preview and
 //! deterministic full-resolution export.
+//!
+//! Bind groups:
+//!   group 0: one dynamic-offset uniform buffer sliced from a persistent arena
+//!            (background / each layer / post each get a slot)
+//!   group 1: sampled texture + sampler (white 1×1, cached layer raster, scene)
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::num::NonZeroU64;
 use std::sync::mpsc;
 
-use bytemuck::{Pod, Zeroable};
 use igui_backend_wgpu::wgpu;
-use igui_backend_wgpu::wgpu::util::DeviceExt;
 use wp_assets::{rasterize_layer_image, rasterize_text, RasterImage};
 use wp_core::shaders::{
-    background_def, layer_def, layer_param_f32, normalize_background_shader,
-    normalize_global_shader, normalize_layer_shader, ParamKind, NO_SHADER,
+    normalize_background_shader, normalize_global_shader, normalize_layer_shader, NO_SHADER,
 };
-use wp_core::{Color, Layer, Project};
+use wp_core::{Layer, Project};
+
+mod geometry;
+mod globals;
+
+use geometry::QuadVertex;
+pub use geometry::{compute_layer_geometry, geometry_for_layer, hit_test, LayerGeometry};
+pub use globals::Globals;
+use globals::{background_globals, layer_cache_key, layer_globals, post_globals};
 
 const SHADER: &str = include_str!("shaders.wgsl");
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Debug)]
-pub struct Globals {
-    pub color_a: [f32; 4],
-    pub color_b: [f32; 4],
-    pub color_c: [f32; 4],
-    pub v0: [f32; 4],
-    pub v1: [f32; 4],
-    pub v2: [f32; 4],
-    pub v3: [f32; 4],
-    pub color_d: [f32; 4],
-    pub color_e: [f32; 4],
-    pub v4: [f32; 4],
-}
-
-impl Default for Globals {
-    fn default() -> Self {
-        Self {
-            color_a: [0.0; 4],
-            color_b: [0.0; 4],
-            color_c: [0.0; 4],
-            v0: [0.0; 4],
-            v1: [0.0; 4],
-            v2: [0.0; 4],
-            v3: [0.0; 4],
-            color_d: [1.0; 4],
-            color_e: [0.0; 4],
-            v4: [0.0; 4],
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct QuadVertex {
-    pos: [f32; 2],
-    uv: [f32; 2],
-}
-
-#[derive(Clone, Debug)]
-pub struct LayerGeometry {
-    /// Index into `Project::layers`.
-    pub layer_index: usize,
-    /// Corners in normalized canvas coordinates, order: TL, TR, BR, BL.
-    pub corners: [[f32; 2]; 4],
-}
+const INITIAL_UNIFORM_SLOTS: usize = 16;
+const VERTEX_BYTES_PER_LAYER: u64 = 6 * std::mem::size_of::<QuadVertex>() as u64;
 
 #[derive(Clone, Debug)]
 pub struct RenderOutput {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Non-fatal errors for layers/assets that could not be drawn.
+    pub errors: Vec<String>,
+}
+
+/// Result of a render that wrote pixels into a caller-provided buffer.
+#[derive(Clone, Debug)]
+pub struct RenderReport {
+    pub width: u32,
+    pub height: u32,
     /// Non-fatal errors for layers/assets that could not be drawn.
     pub errors: Vec<String>,
 }
@@ -99,14 +73,14 @@ struct CachedTexture {
     height: u32,
     baseline: f32,
     ascent: f32,
-    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    warnings: Vec<String>,
 }
 
-#[derive(Clone)]
 struct PreparedLayer {
     shader: String,
     globals: Globals,
-    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
     vertices: Vec<QuadVertex>,
 }
 
@@ -114,25 +88,38 @@ struct RenderTargets {
     width: u32,
     height: u32,
     scene_view: wgpu::TextureView,
+    scene_bind_group: wgpu::BindGroup,
     out_tex: wgpu::Texture,
     out_view: wgpu::TextureView,
     _scene_tex: wgpu::Texture,
 }
 
+struct UniformArena {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    capacity_slots: usize,
+}
+
 pub struct Compositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    layout: wgpu::BindGroupLayout,
+    uniform_layout: wgpu::BindGroupLayout,
+    texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    white_view: wgpu::TextureView,
-    bg_pipelines: Vec<(&'static str, wgpu::RenderPipeline)>,
-    layer_pipelines: Vec<(&'static str, wgpu::RenderPipeline)>,
-    post_pipelines: Vec<(&'static str, wgpu::RenderPipeline)>,
+    white_bind_group: wgpu::BindGroup,
+    _white_tex: wgpu::Texture,
+    bg_pipelines: HashMap<&'static str, wgpu::RenderPipeline>,
+    layer_pipelines: HashMap<&'static str, wgpu::RenderPipeline>,
+    post_pipelines: HashMap<&'static str, wgpu::RenderPipeline>,
     tex_cache: HashMap<String, CachedTexture>,
     tex_last_used: HashMap<String, u64>,
     tex_clock: u64,
     targets: Option<RenderTargets>,
     readback_buf: Option<(u64, wgpu::Buffer)>,
+    uniform_arena: Option<UniformArena>,
+    uniform_stride: u32,
+    uniform_scratch: Vec<u8>,
+    vertex_buffers: Vec<wgpu::Buffer>,
     /// Geometry of the most recently rendered non-background layers.
     pub last_geometries: Vec<LayerGeometry>,
     /// Viewport size the geometries were computed for (canvas space).
@@ -164,21 +151,24 @@ impl Compositor {
 
     /// Creates a compositor on an existing device/queue (e.g. igui's WgpuBackend).
     pub fn from_device(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self, String> {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("wp_render.bind_group_layout"),
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wp_render.uniform_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<Globals>() as u64),
+                },
+                count: None,
+            }],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wp_render.texture_layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -188,7 +178,7 @@ impl Compositor {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 2,
+                    binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -197,7 +187,7 @@ impl Compositor {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("wp_render.pipeline_layout"),
-            bind_group_layouts: &[&layout],
+            bind_group_layouts: &[&uniform_layout, &texture_layout],
             push_constant_ranges: &[],
         });
 
@@ -212,7 +202,7 @@ impl Compositor {
             ..Default::default()
         });
 
-        let (_white_tex, white_view) = make_texture(
+        let (white_tex, white_view) = make_texture(
             &device,
             &queue,
             1,
@@ -220,6 +210,8 @@ impl Compositor {
             &[255, 255, 255, 255],
             "wp_render.white",
         );
+        let white_bind_group =
+            make_texture_bind_group(&device, &texture_layout, &white_view, &sampler);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("wp_render.shaders"),
@@ -243,70 +235,62 @@ impl Compositor {
             ],
         }];
 
-        let mut bg_pipelines = Vec::new();
-        for (id, entry) in [
-            ("gradient", "fs_gradient"),
-            ("mesh_gradient", "fs_mesh"),
-            ("aurora", "fs_aurora"),
-            ("dots", "fs_dots"),
-            ("stripes", "fs_stripes"),
-            ("nebula", "fs_nebula"),
-        ] {
+        // Pipelines are driven by the shader registry so a newly registered
+        // shader cannot be silently missing from the renderer.
+        let mut bg_pipelines = HashMap::new();
+        for def in wp_core::shaders::background_shaders() {
             let p = make_pipeline(
                 &device,
                 &pipeline_layout,
                 &shader,
                 "vs_fullscreen",
                 &[],
-                entry,
+                def.entry,
                 None,
             );
-            bg_pipelines.push((id, p));
+            bg_pipelines.insert(def.id, p);
         }
 
-        let mut layer_pipelines = Vec::new();
-        for (id, entry) in [
-            (NO_SHADER, "fs_layer"),
-            ("text_outline", "fs_text_outline"),
-            ("text_glow", "fs_text_glow"),
-            ("text_gradient_fill", "fs_text_gradient"),
-        ] {
+        let mut layer_pipelines = HashMap::new();
+        for def in wp_core::shaders::layer_shaders() {
             let p = make_pipeline(
                 &device,
                 &pipeline_layout,
                 &shader,
                 "vs_quad",
                 &quad_layout,
-                entry,
+                def.entry,
                 Some(wgpu::BlendState::ALPHA_BLENDING),
             );
-            layer_pipelines.push((id, p));
+            layer_pipelines.insert(def.id, p);
         }
 
-        let mut post_pipelines = Vec::new();
-        for (id, entry) in [
-            ("post_processing", "fs_post"),
-            ("duotone", "fs_duotone"),
-            ("identity", "fs_identity"),
-        ] {
+        let mut post_pipelines = HashMap::new();
+        for def in wp_core::shaders::global_shaders() {
             let p = make_pipeline(
                 &device,
                 &pipeline_layout,
                 &shader,
                 "vs_fullscreen",
                 &[],
-                entry,
+                def.entry,
                 None,
             );
-            post_pipelines.push((id, p));
+            post_pipelines.insert(def.id, p);
         }
+
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
+        let gsize = std::mem::size_of::<Globals>();
+        let uniform_stride = gsize.div_ceil(align) * align;
 
         Ok(Self {
             device,
             queue,
-            layout,
+            uniform_layout,
+            texture_layout,
             sampler,
-            white_view,
+            white_bind_group,
+            _white_tex: white_tex,
             bg_pipelines,
             layer_pipelines,
             post_pipelines,
@@ -315,6 +299,10 @@ impl Compositor {
             tex_clock: 0,
             targets: None,
             readback_buf: None,
+            uniform_arena: None,
+            uniform_stride: uniform_stride as u32,
+            uniform_scratch: Vec::new(),
+            vertex_buffers: Vec::new(),
             last_geometries: Vec::new(),
             last_canvas_size: (1.0, 1.0),
         })
@@ -330,6 +318,27 @@ impl Compositor {
         height: u32,
         time_override: Option<f32>,
     ) -> Result<RenderOutput, String> {
+        let mut rgba = Vec::new();
+        let report = self.render_into(project, width, height, time_override, &mut rgba)?;
+        Ok(RenderOutput {
+            width: report.width,
+            height: report.height,
+            rgba,
+            errors: report.errors,
+        })
+    }
+
+    /// Same as [`Compositor::render`], but writes the readback pixels into the
+    /// caller's `rgba` buffer (cleared and reused) so interactive preview does
+    /// not allocate a multi-megabyte buffer every frame.
+    pub fn render_into(
+        &mut self,
+        project: &Project,
+        width: u32,
+        height: u32,
+        time_override: Option<f32>,
+        rgba: &mut Vec<u8>,
+    ) -> Result<RenderReport, String> {
         let width = width.max(1);
         let height = height.max(1);
         let cw = project.canvas.width.max(1) as f32;
@@ -348,19 +357,23 @@ impl Compositor {
             None => ("gradient", Globals::default()),
         };
 
-        // ---- layer plan (also resolves and uploads textures) ----
+        // ---- layer plan (resolves cached GPU textures + bind groups) ----
         let mut layers: Vec<PreparedLayer> = Vec::new();
         for (idx, layer) in project.layers.iter().enumerate() {
             if layer.is_background() {
                 continue;
             }
-            let (view, tex_w, tex_h, baseline, ascent) = match self.get_layer_texture(layer) {
-                Ok(tex) => tex,
-                Err(e) => {
-                    errors.push(format!("layer {idx} ({}): {e}", layer.kind));
-                    continue;
-                }
-            };
+            let (bind_group, tex_w, tex_h, baseline, ascent, warnings) =
+                match self.get_layer_texture(layer) {
+                    Ok(tex) => tex,
+                    Err(e) => {
+                        errors.push(format!("layer {idx} ({}): {e}", layer.kind));
+                        continue;
+                    }
+                };
+            for w in warnings {
+                errors.push(format!("layer {idx} ({}): {w}", layer.kind));
+            }
 
             let shader = normalize_layer_shader(&layer.shader_path).to_string();
             let globals = layer_globals(layer, &shader, width, height);
@@ -373,7 +386,7 @@ impl Compositor {
             layers.push(PreparedLayer {
                 shader,
                 globals,
-                view,
+                bind_group,
                 vertices,
             });
         }
@@ -393,24 +406,67 @@ impl Compositor {
         if needs_targets {
             let scene_tex = make_render_target(&self.device, width, height, "wp_render.scene");
             let scene_view = scene_tex.create_view(&Default::default());
+            let scene_bind_group = make_texture_bind_group(
+                &self.device,
+                &self.texture_layout,
+                &scene_view,
+                &self.sampler,
+            );
             let out_tex = make_render_target(&self.device, width, height, "wp_render.output");
             let out_view = out_tex.create_view(&Default::default());
             self.targets = Some(RenderTargets {
                 width,
                 height,
                 scene_view,
+                scene_bind_group,
                 out_tex,
                 out_view,
                 _scene_tex: scene_tex,
             });
         }
-        let (scene_view, out_view) = {
-            let t = self.targets.as_ref().unwrap();
-            (t.scene_view.clone(), t.out_view.clone())
+        let (scene_view, scene_bind_group, out_view) = {
+            let t = self.targets.as_ref().expect("targets created above");
+            (
+                t.scene_view.clone(),
+                t.scene_bind_group.clone(),
+                t.out_view.clone(),
+            )
         };
 
-        let mut keep_bind_groups: Vec<wgpu::BindGroup> = Vec::new();
-        let mut keep_buffers: Vec<wgpu::Buffer> = Vec::new();
+        // ---- uniform slots: 0 = background, 1..=n = layers, n+1 = post ----
+        let slots = layers.len() + 2;
+        let stride = self.uniform_stride as usize;
+        let gsize = std::mem::size_of::<Globals>();
+        self.uniform_scratch.clear();
+        self.uniform_scratch.resize(slots * stride, 0);
+        {
+            let scratch = &mut self.uniform_scratch;
+            scratch[0..gsize].copy_from_slice(bytemuck::bytes_of(&bg_globals));
+            for (i, layer) in layers.iter().enumerate() {
+                let off = (i + 1) * stride;
+                scratch[off..off + gsize].copy_from_slice(bytemuck::bytes_of(&layer.globals));
+            }
+            let off = (layers.len() + 1) * stride;
+            scratch[off..off + gsize].copy_from_slice(bytemuck::bytes_of(&post_globals));
+        }
+        self.ensure_uniform_arena(slots);
+        let (arena_buffer, uniform_bind) = {
+            let arena = self.uniform_arena.as_ref().expect("arena created above");
+            (arena.buffer.clone(), arena.bind_group.clone())
+        };
+        self.queue
+            .write_buffer(&arena_buffer, 0, &self.uniform_scratch[..slots * stride]);
+
+        // ---- vertex buffers (pooled per layer, reused across frames) ----
+        let mut layer_vbufs: Vec<wgpu::Buffer> = Vec::with_capacity(layers.len());
+        for (i, layer) in layers.iter().enumerate() {
+            let bytes: &[u8] = bytemuck::cast_slice(&layer.vertices);
+            let size = (bytes.len() as u64).max(VERTEX_BYTES_PER_LAYER);
+            let buf = ensure_vertex_buffer(&self.device, &mut self.vertex_buffers, i, size);
+            self.queue.write_buffer(&buf, 0, bytes);
+            layer_vbufs.push(buf);
+        }
+
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -418,16 +474,6 @@ impl Compositor {
             });
 
         // ---- pass 1: background ----
-        let bg_uniform = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("wp_render.bg_uniform"),
-                contents: bytemuck::bytes_of(&bg_globals),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        keep_buffers.push(bg_uniform);
-        let bg_bind = self.make_bind_group(keep_buffers.last().unwrap(), &self.white_view);
-        keep_bind_groups.push(bg_bind);
         {
             let pass = &mut encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("wp_render.bg_pass"),
@@ -444,41 +490,17 @@ impl Compositor {
                 occlusion_query_set: None,
             });
             if bg_layer.is_some() {
-                if let Some((_, pipeline)) =
-                    self.bg_pipelines.iter().find(|(id, _)| *id == bg_shader)
-                {
+                if let Some(pipeline) = self.bg_pipelines.get(bg_shader) {
                     pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, keep_bind_groups.last().unwrap(), &[]);
+                    pass.set_bind_group(0, &uniform_bind, &[0]);
+                    pass.set_bind_group(1, &self.white_bind_group, &[]);
                     pass.draw(0..3, 0..1);
                 }
             }
         }
 
         // ---- pass 2: layers ----
-        let mut layer_binds: Vec<wgpu::BindGroup> = Vec::new();
-        let mut layer_vbufs: Vec<wgpu::Buffer> = Vec::new();
         if !layers.is_empty() {
-            for layer in &layers {
-                let ub = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("wp_render.layer_uniform"),
-                        contents: bytemuck::bytes_of(&layer.globals),
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    });
-                let bind = self.make_bind_group(&ub, &layer.view);
-                let vb = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("wp_render.layer_vertices"),
-                        contents: bytemuck::cast_slice(&layer.vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                layer_binds.push(bind);
-                layer_vbufs.push(vb);
-                keep_buffers.push(ub);
-            }
-
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("wp_render.layer_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -496,29 +518,18 @@ impl Compositor {
             for (i, layer) in layers.iter().enumerate() {
                 let pipeline = self
                     .layer_pipelines
-                    .iter()
-                    .find(|(id, _)| *id == layer.shader.as_str())
-                    .or_else(|| self.layer_pipelines.first())
-                    .map(|(_, p)| p)
-                    .unwrap();
+                    .get(layer.shader.as_str())
+                    .or_else(|| self.layer_pipelines.get(NO_SHADER))
+                    .expect("layer pipelines built at init");
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &layer_binds[i], &[]);
+                pass.set_bind_group(0, &uniform_bind, &[((i + 1) * stride) as u32]);
+                pass.set_bind_group(1, &layer.bind_group, &[]);
                 pass.set_vertex_buffer(0, layer_vbufs[i].slice(..));
                 pass.draw(0..6, 0..1);
             }
         }
 
         // ---- pass 3: global post shader ----
-        let post_uniform = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("wp_render.post_uniform"),
-                contents: bytemuck::bytes_of(&post_globals),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        keep_buffers.push(post_uniform);
-        let post_bind = self.make_bind_group(keep_buffers.last().unwrap(), &scene_view);
-        keep_bind_groups.push(post_bind);
         {
             let pass = &mut encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("wp_render.post_pass"),
@@ -536,17 +547,12 @@ impl Compositor {
             });
             let pipeline = self
                 .post_pipelines
-                .iter()
-                .find(|(id, _)| *id == post_shader)
-                .or_else(|| {
-                    self.post_pipelines
-                        .iter()
-                        .find(|(id, _)| *id == "post_processing")
-                })
-                .map(|(_, p)| p)
-                .unwrap();
+                .get(post_shader)
+                .or_else(|| self.post_pipelines.get("post_processing"))
+                .expect("post pipelines built at init");
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, keep_bind_groups.last().unwrap(), &[]);
+            pass.set_bind_group(0, &uniform_bind, &[((layers.len() + 1) * stride) as u32]);
+            pass.set_bind_group(1, &scene_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
 
@@ -559,62 +565,70 @@ impl Compositor {
             readback_buf,
             ..
         } = self;
-        let out_tex = &targets.as_ref().unwrap().out_tex;
-        let rgba = read_texture_reuse(device, queue, readback_buf, out_tex, width, height)?;
-        drop(layer_binds);
+        let out_tex = &targets.as_ref().expect("targets exist").out_tex;
+        read_texture_reuse(device, queue, readback_buf, out_tex, width, height, rgba)?;
         drop(layer_vbufs);
-        drop(keep_bind_groups);
-        drop(keep_buffers);
-        Ok(RenderOutput {
+        Ok(RenderReport {
             width,
             height,
-            rgba,
             errors,
         })
     }
 
-    fn make_bind_group(
-        &self,
-        uniform: &wgpu::Buffer,
-        texture_view: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wp_render.bind_group"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        })
+    fn ensure_uniform_arena(&mut self, slots: usize) {
+        let current_capacity = match &self.uniform_arena {
+            Some(arena) if arena.capacity_slots >= slots => return,
+            Some(arena) => arena.capacity_slots,
+            None => 0,
+        };
+        let new_cap = (current_capacity.max(INITIAL_UNIFORM_SLOTS))
+            .max(slots)
+            .next_power_of_two();
+        let size = (new_cap * self.uniform_stride as usize) as u64;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wp_render.uniform_arena"),
+            size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wp_render.uniform_bind_group"),
+            layout: &self.uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<Globals>() as u64),
+                }),
+            }],
+        });
+        self.uniform_arena = Some(UniformArena {
+            buffer,
+            bind_group,
+            capacity_slots: new_cap,
+        });
     }
 
-    /// Returns the GPU texture for a layer, rasterizing only on cache miss.
+    /// Returns the bind group + metrics for a layer's cached texture,
+    /// rasterizing only on cache miss.
     #[allow(clippy::type_complexity)]
     fn get_layer_texture(
         &mut self,
         layer: &Layer,
-    ) -> Result<(wgpu::TextureView, u32, u32, f32, f32), String> {
+    ) -> Result<(wgpu::BindGroup, u32, u32, f32, f32, Vec<String>), String> {
         let key = layer_cache_key(layer);
         self.tex_clock += 1;
         let clock = self.tex_clock;
         if let Some(cached) = self.tex_cache.get(&key) {
             self.tex_last_used.insert(key, clock);
             return Ok((
-                cached.view.clone(),
+                cached.bind_group.clone(),
                 cached.width,
                 cached.height,
                 cached.baseline,
                 cached.ascent,
+                cached.warnings.clone(),
             ));
         }
         let raster = rasterize_layered(layer)?;
@@ -631,13 +645,21 @@ impl Compositor {
                 self.tex_cache.remove(&old);
             }
         }
-        let cached = make_texture_cached(&self.device, &self.queue, &raster, &key)?;
+        let cached = make_texture_cached(
+            &self.device,
+            &self.queue,
+            &self.texture_layout,
+            &self.sampler,
+            &raster,
+            &key,
+        )?;
         let result = (
-            cached.view.clone(),
+            cached.bind_group.clone(),
             cached.width,
             cached.height,
             cached.baseline,
             cached.ascent,
+            cached.warnings.clone(),
         );
         self.tex_last_used.insert(key.clone(), clock);
         self.tex_cache.insert(key, cached);
@@ -652,313 +674,6 @@ pub fn rasterize_layered(layer: &Layer) -> Result<RasterImage, String> {
         "image" | "logo" => rasterize_layer_image(layer),
         "emoji" => Err("emoji layers are not supported".into()),
         other => Err(format!("unknown non-background layer type {other:?}")),
-    }
-}
-
-fn layer_cache_key(layer: &Layer) -> String {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    match layer.kind.as_str() {
-        "text" => {
-            layer.text.hash(&mut h);
-            layer.font_path.hash(&mut h);
-            layer.font_size.hash(&mut h);
-            layer.h_align.hash(&mut h);
-            layer.device_info.hash(&mut h);
-            format!("text:{:x}", h.finish())
-        }
-        _ => {
-            layer.texture_path.hash(&mut h);
-            layer.svg_source.hash(&mut h);
-            if !layer.texture_path.trim().is_empty() && layer.svg_source.trim().is_empty() {
-                if let Ok(meta) = std::fs::metadata(layer.texture_path.trim()) {
-                    if let Ok(modified) = meta.modified() {
-                        modified.hash(&mut h);
-                    }
-                }
-            }
-            format!("img:{:x}", h.finish())
-        }
-    }
-}
-
-fn background_globals(
-    layer: &Layer,
-    shader: &str,
-    width: u32,
-    height: u32,
-    time_override: Option<f32>,
-) -> Globals {
-    let def = background_def(shader);
-    let mut g = Globals::default();
-    g.color_a = layer.color_a.to_array();
-    g.color_b = layer.color_b.to_array();
-    g.v0[0] = layer.angle;
-    g.v0[1] = layer_param_f32(layer, def, "scale");
-    g.v0[2] = time_override.unwrap_or_else(|| layer_param_f32(layer, def, "time"));
-    g.v0[3] = layer_param_f32(layer, def, "brightness");
-    let extra = match shader {
-        "dots" => layer_param_f32(layer, def, "dot_ratio"),
-        "stripes" => layer_param_f32(layer, def, "stripe_ratio"),
-        _ => 0.0,
-    };
-    g.v2[2] = extra;
-    let kind = match layer.bg_type.as_str() {
-        "solid" => 0.0,
-        "radial_gradient" => 2.0,
-        _ => 1.0,
-    };
-    g.v3 = [
-        width as f32,
-        height as f32,
-        layer.opacity.clamp(0.0, 1.0),
-        kind,
-    ];
-    g
-}
-
-fn layer_globals(layer: &Layer, shader: &str, width: u32, height: u32) -> Globals {
-    let def = layer_def(shader);
-    let mut g = Globals::default();
-    let is_text = layer.kind == "text";
-    g.color_d = if is_text {
-        layer.color.to_array()
-    } else {
-        [1.0, 1.0, 1.0, 1.0]
-    };
-    g.v3[0] = width as f32;
-    g.v3[1] = height as f32;
-    g.v3[2] = layer.opacity.clamp(0.0, 1.0);
-    let param = |name: &str| layer_param_f32(layer, def, name);
-    let color_param = |name: &str| -> Color {
-        let default = def
-            .params
-            .iter()
-            .find(|p| p.name == name && p.kind == ParamKind::Color)
-            .map(|p| p.color_default)
-            .unwrap_or(Color::white());
-        layer.color_param(name, default)
-    };
-    match shader {
-        "text_outline" => {
-            g.color_e = color_param("outline_color").to_array();
-            g.v4 = [param("width"), param("strength"), 0.0, 0.0];
-        }
-        "text_glow" => {
-            g.color_e = color_param("glow_color").to_array();
-            g.v4 = [0.0, 0.0, param("intensity"), param("radius")];
-        }
-        "text_gradient_fill" => {
-            g.color_a = color_param("color_a").to_array();
-            g.color_b = color_param("color_b").to_array();
-            g.v0[0] = param("angle");
-        }
-        _ => {}
-    }
-    g
-}
-
-fn post_globals(project: &Project, shader: &str) -> Globals {
-    let def = wp_core::shaders::global_def(shader);
-    let mut g = Globals::default();
-    if shader == "duotone" {
-        let color_default = |name: &str| -> Color {
-            def.params
-                .iter()
-                .find(|p| p.name == name)
-                .map(|p| p.color_default)
-                .unwrap_or(Color::white())
-        };
-        let color_of = |name: &str| -> Color {
-            match project.global_shader_params.get(name) {
-                Some(serde_json::Value::String(s)) => {
-                    Color::from_hex(s).unwrap_or_else(|| color_default(name))
-                }
-                _ => color_default(name),
-            }
-        };
-        g.color_a = color_of("color_a").to_array();
-        g.color_b = color_of("color_b").to_array();
-        let amount = project
-            .global_shader_params
-            .get("amount")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32)
-            .unwrap_or(1.0);
-        g.v2[2] = amount;
-        return g;
-    }
-    // post_processing: start with effect defaults, then project effects, then
-    // explicit global_shader_params overrides.
-    let p = |name: &str| -> f32 {
-        def.params
-            .iter()
-            .find(|d| d.name == name)
-            .map(|d| d.default)
-            .unwrap_or(0.0)
-    };
-    let mut noise_amount = 0.0f32;
-    let mut noise_scale = p("noise_scale");
-    let mut grain_amount = 0.0f32;
-    let mut grain_scale = p("grain_scale");
-    let mut vignette_amount = 0.0f32;
-    let mut vignette_softness = p("vignette_softness");
-    let _ = (&mut noise_amount, &mut grain_amount, &mut vignette_amount);
-    for effect in &project.effects {
-        if !effect.enabled() {
-            continue;
-        }
-        match effect.kind.as_str() {
-            "noise" => {
-                noise_amount = effect.f32_param("amount", 0.5);
-                noise_scale = effect.f32_param("scale", 8.0);
-            }
-            "grain" => {
-                grain_amount = effect.f32_param("amount", 0.3);
-                grain_scale = effect.f32_param("scale", 4.0);
-            }
-            "vignette" => {
-                vignette_amount = effect.f32_param("amount", 0.5);
-                vignette_softness = effect.f32_param("softness", 0.5);
-            }
-            _ => {}
-        }
-    }
-    let override_f32 = |map: &wp_core::Params, key: &str, current: &mut f32| {
-        if let Some(v) = map.get(key).and_then(|v| v.as_f64()) {
-            *current = v as f32;
-        }
-    };
-    override_f32(
-        &project.global_shader_params,
-        "noise_amount",
-        &mut noise_amount,
-    );
-    override_f32(
-        &project.global_shader_params,
-        "noise_scale",
-        &mut noise_scale,
-    );
-    override_f32(
-        &project.global_shader_params,
-        "grain_amount",
-        &mut grain_amount,
-    );
-    override_f32(
-        &project.global_shader_params,
-        "grain_scale",
-        &mut grain_scale,
-    );
-    override_f32(
-        &project.global_shader_params,
-        "vignette_amount",
-        &mut vignette_amount,
-    );
-    override_f32(
-        &project.global_shader_params,
-        "vignette_softness",
-        &mut vignette_softness,
-    );
-    g.v1 = [noise_amount, noise_scale, grain_amount, grain_scale];
-    g.v2[0] = vignette_amount;
-    g.v2[1] = vignette_softness;
-    g
-}
-
-struct Geometry {
-    /// Canvas pixels TL, TR, BR, BL.
-    canvas_corners: [[f32; 2]; 4],
-    /// Normalized canvas coords TL, TR, BR, BL.
-    norm_corners: [[f32; 2]; 4],
-}
-
-impl Geometry {
-    fn vertices_ncd(&self, width: f32, height: f32, cw: f32, ch: f32) -> Vec<QuadVertex> {
-        let _ = (width, height);
-        let ndc = |p: [f32; 2]| -> [f32; 2] {
-            let nx = p[0] / cw * 2.0 - 1.0;
-            let ny = 1.0 - p[1] / ch * 2.0;
-            [nx, ny]
-        };
-        let c = self.canvas_corners;
-        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-        let v = |i: usize| QuadVertex {
-            pos: ndc(c[i]),
-            uv: uvs[i],
-        };
-        vec![v(0), v(1), v(2), v(0), v(2), v(3)]
-    }
-}
-
-fn compute_layer_geometry(
-    layer: &Layer,
-    tex_w: u32,
-    tex_h: u32,
-    cw: f32,
-    ch: f32,
-    baseline: f32,
-    ascent: f32,
-) -> Geometry {
-    let tw = tex_w as f32;
-    let th = tex_h as f32;
-    let is_text = layer.kind == "text";
-    let mut pos = layer.position;
-    let mut scale = layer.scale;
-    let mut rot = layer.rotation;
-
-    if layer.fit_mode != "custom" && !is_text {
-        let mode = layer.fit_mode.as_str();
-        let sx = cw / tw;
-        let sy = ch / th;
-        let mut s = 0.0;
-        match mode {
-            "fit" => s = sx.min(sy),
-            "fill" => s = sx.max(sy),
-            "stretch" => {
-                scale.x = sx;
-                scale.y = sy;
-            }
-            "center" => s = 1.0,
-            "keep_aspect" => s = sx.min(sy).min(1.0),
-            _ => {
-                s = 0.0;
-            }
-        }
-        if mode != "stretch" && mode != "custom" && mode != "" {
-            scale.x = s;
-            scale.y = s;
-        }
-        rot = 0.0;
-        pos.x = 0.5 - scale.x * ((0.5 - layer.anchor.x) * tw) / cw;
-        pos.y = 0.5 - scale.y * ((0.5 - layer.anchor.y) * th) / ch;
-    }
-
-    let baseline_mode = layer.baseline && layer.kind == "text";
-    let ax = if baseline_mode { 0.0 } else { layer.anchor.x };
-    let ay = if baseline_mode { 0.0 } else { layer.anchor.y };
-    let shift = if baseline_mode {
-        baseline.max(ascent)
-    } else {
-        0.0
-    };
-
-    let c = rot.cos();
-    let s = rot.sin();
-    let uvs = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
-    let mut canvas_corners = [[0.0f32; 2]; 4];
-    let mut norm_corners = [[0.0f32; 2]; 4];
-    for (i, (u, v)) in uvs.iter().enumerate() {
-        let lx = (*u - ax) * tw * scale.x;
-        let ly = (*v - ay) * th * scale.y - shift * scale.y;
-        let rx = c * lx - s * ly;
-        let ry = s * lx + c * ly;
-        let cx = pos.x * cw + rx;
-        let cy = pos.y * ch + ry;
-        canvas_corners[i] = [cx, cy];
-        norm_corners[i] = [cx / cw, cy / ch];
-    }
-    Geometry {
-        canvas_corners,
-        norm_corners,
     }
 }
 
@@ -1011,9 +726,33 @@ fn make_texture(
     (texture, view)
 }
 
+fn make_texture_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wp_render.texture_bind_group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
 fn make_texture_cached(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    texture_layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
     raster: &RasterImage,
     label: &str,
 ) -> Result<CachedTexture, String> {
@@ -1023,7 +762,7 @@ fn make_texture_cached(
     {
         return Err(format!("invalid raster for {label}"));
     }
-    let (texture, view) = make_texture(
+    let (_texture, view) = make_texture(
         device,
         queue,
         raster.width,
@@ -1031,14 +770,40 @@ fn make_texture_cached(
         &raster.rgba,
         label,
     );
-    let _ = texture;
+    let bind_group = make_texture_bind_group(device, texture_layout, &view, sampler);
     Ok(CachedTexture {
         width: raster.width,
         height: raster.height,
         baseline: raster.baseline,
         ascent: raster.ascent,
-        view,
+        bind_group,
+        warnings: raster.warnings.clone(),
     })
+}
+
+fn ensure_vertex_buffer(
+    device: &wgpu::Device,
+    pool: &mut Vec<wgpu::Buffer>,
+    index: usize,
+    size: u64,
+) -> wgpu::Buffer {
+    while pool.len() <= index {
+        pool.push(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wp_render.layer_vertices"),
+            size: VERTEX_BYTES_PER_LAYER,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+    }
+    if pool[index].size() < size {
+        pool[index] = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wp_render.layer_vertices"),
+            size: size.next_power_of_two(),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+    }
+    pool[index].clone()
 }
 
 fn make_render_target(
@@ -1109,6 +874,7 @@ fn make_pipeline(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_texture_reuse(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1116,7 +882,8 @@ fn read_texture_reuse(
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
-) -> Result<Vec<u8>, String> {
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let unpadded = width * 4;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let padded = unpadded.div_ceil(align) * align;
@@ -1170,56 +937,18 @@ fn read_texture_reuse(
         .map_err(|e| format!("readback channel: {e}"))?
         .map_err(|e| format!("readback map: {e:?}"))?;
     let mapped = slice.get_mapped_range();
-    let mut out = Vec::with_capacity((unpadded * height) as usize);
-    for row in 0..height {
-        let start = (row * padded) as usize;
-        out.extend_from_slice(&mapped[start..start + unpadded as usize]);
+    out.clear();
+    out.reserve((unpadded * height) as usize);
+    if padded == unpadded {
+        // Rows are already tightly packed: one memcpy.
+        out.extend_from_slice(&mapped[..needed as usize]);
+    } else {
+        for row in 0..height {
+            let start = (row * padded) as usize;
+            out.extend_from_slice(&mapped[start..start + unpadded as usize]);
+        }
     }
     drop(mapped);
     buffer.unmap();
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------
-// Hit testing helpers (shared with the editor UI)
-// ---------------------------------------------------------------------------
-
-fn point_in_quad(p: [f32; 2], q: &[[f32; 2]; 4]) -> bool {
-    let mut sign = 0.0f32;
-    for i in 0..4 {
-        let a = q[i];
-        let b = q[(i + 1) % 4];
-        let cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-        if cross.abs() < 1e-7 {
-            continue;
-        }
-        let s = cross.signum();
-        if sign == 0.0 {
-            sign = s;
-        } else if s != sign {
-            return false;
-        }
-    }
-    true
-}
-
-/// Topmost layer (index into `Project::layers`) containing the normalized point.
-pub fn hit_test(geometries: &[LayerGeometry], nx: f32, ny: f32) -> Option<usize> {
-    for g in geometries.iter().rev() {
-        if point_in_quad([nx, ny], &g.corners) {
-            return Some(g.layer_index);
-        }
-    }
-    None
-}
-
-/// Corners of a layer in normalized canvas coordinates: TL, TR, BR, BL.
-pub fn geometry_for_layer(
-    geometries: &[LayerGeometry],
-    layer_index: usize,
-) -> Option<[[f32; 2]; 4]> {
-    geometries
-        .iter()
-        .find(|g| g.layer_index == layer_index)
-        .map(|g| g.corners)
+    Ok(())
 }

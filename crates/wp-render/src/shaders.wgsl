@@ -4,7 +4,12 @@
 //   color_a/b/c  : colors
 //   v0           : angle, scale, time, brightness
 //   v1           : noise_amount, noise_scale, grain_amount, grain_scale
-//   v2           : vignette_amount, vignette_softness, extra0(dot/stripe/amount), extra1
+//   v2           : background extras, by shader (see background_globals in
+//                  wp-render/src/globals.rs): dots/stripes dot|stripe_ratio in
+//                  z; conic repeat in x; waves amplitude/frequency in xy; grid
+//                  line_ratio/major_every/major_ratio in xyz; starfield
+//                  density/twinkle/seed in xyz. post: vignette_amount/softness
+//                  in xy (duotone amount in z, color_grading tint in x)
 //   v3           : resolution.x, resolution.y, opacity, kind
 //   color_d      : layer base color (text color; white for images)
 //   color_e      : outline / glow color
@@ -24,8 +29,8 @@ struct Globals {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
-@group(0) @binding(1) var tex: texture_2d<f32>;
-@group(0) @binding(2) var samp: sampler;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -162,6 +167,83 @@ fn fbm(x0: vec2<f32>) -> f32 {
     return v;
 }
 
+@fragment fn fs_starfield(in: VsOut) -> @location(0) vec4<f32> {
+    var p = in.uv - vec2<f32>(0.5);
+    let angle = g.v0.x;
+    let scale = g.v0.y;
+    let time = g.v0.z;
+    let density = g.v2.x;
+    let twinkle = g.v2.y;
+    let seed = g.v2.z;
+    let c = cos(angle);
+    let s = sin(angle);
+    p = vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y) * scale;
+    let cell = floor(p);
+    let f = fract(p) - vec2<f32>(0.5);
+    let h = rand(cell + vec2<f32>(seed, seed * 0.7));
+    let h2 = rand(cell * 1.31 + vec2<f32>(seed + 17.0, seed * 0.3 + 5.0));
+    let present = step(1.0 - density, h);
+    let offset = (vec2<f32>(h2, rand(cell + vec2<f32>(3.0, 7.0))) - vec2<f32>(0.5)) * 0.5;
+    let d = length(f - offset);
+    let core = smoothstep(0.18, 0.0, d);
+    let tw = 1.0 - twinkle * (0.5 + 0.5 * sin(time * 6.2831853 + h * 40.0));
+    let star = clamp(core * present * tw, 0.0, 1.0);
+    return vec4<f32>(mix(g.color_a.rgb, g.color_b.rgb, star) * g.v3.z, 1.0);
+}
+
+@fragment fn fs_conic_gradient(in: VsOut) -> @location(0) vec4<f32> {
+    let p = in.uv - vec2<f32>(0.5);
+    let ang = atan2(p.y, p.x) + g.v0.x;
+    let repeat = max(g.v2.x, 1.0);
+    let t = fract(ang / 6.2831853 * repeat);
+    // Triangle wave gives a seamless wrap instead of a hard seam.
+    let tri = 1.0 - abs(t * 2.0 - 1.0);
+    return vec4<f32>(mix(g.color_a.rgb, g.color_b.rgb, tri) * g.v3.z, 1.0);
+}
+
+@fragment fn fs_waves(in: VsOut) -> @location(0) vec4<f32> {
+    var p = in.uv - vec2<f32>(0.5);
+    let angle = g.v0.x;
+    let scale = g.v0.y;
+    let amplitude = g.v2.x;
+    let frequency = g.v2.y;
+    let c = cos(angle);
+    let s = sin(angle);
+    p = vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y) * scale;
+    let warp = sin(p.y * 6.2831853) * 1.5;
+    let w1 = sin(p.x * frequency * 6.2831853 + warp);
+    let w2 = sin(p.x * frequency * 3.7 - warp * 0.7 + 1.3);
+    let t = clamp(
+        0.5 + 0.5 * (w1 * amplitude + w2 * (1.0 - amplitude) * 0.6),
+        0.0,
+        1.0,
+    );
+    return vec4<f32>(mix(g.color_a.rgb, g.color_b.rgb, t) * g.v3.z, 1.0);
+}
+
+@fragment fn fs_grid(in: VsOut) -> @location(0) vec4<f32> {
+    var p = in.uv - vec2<f32>(0.5);
+    let angle = g.v0.x;
+    let scale = g.v0.y;
+    let line_ratio = g.v2.x;
+    let major_every = max(g.v2.y, 1.0);
+    let major_ratio = g.v2.z;
+    let c = cos(angle);
+    let s = sin(angle);
+    p = vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y) * scale + vec2<f32>(0.5);
+    let d = abs(fract(p - vec2<f32>(0.5)) - vec2<f32>(0.5));
+    let minor_d = min(d.x, d.y);
+    let half_w = line_ratio * 0.5;
+    let minor = 1.0 - smoothstep(half_w * 0.6, half_w, minor_d);
+    let pm = p / major_every;
+    let dm = abs(fract(pm - vec2<f32>(0.5)) - vec2<f32>(0.5)) * major_every;
+    let major_d = min(dm.x, dm.y);
+    let major_half = max(half_w * major_ratio, half_w);
+    let major = 1.0 - smoothstep(major_half * 0.6, major_half, major_d);
+    let mask = clamp(max(minor, major), 0.0, 1.0);
+    return vec4<f32>(mix(g.color_a.rgb, g.color_b.rgb, mask) * g.v3.z, 1.0);
+}
+
 @fragment fn fs_nebula(in: VsOut) -> @location(0) vec4<f32> {
     let resolution = g.v3.xy;
     var p = (in.uv * resolution - resolution * 0.5) / resolution.y;
@@ -257,6 +339,61 @@ fn fbm(x0: vec2<f32>) -> f32 {
     return vec4<f32>(grad, alpha * g.v3.z);
 }
 
+@fragment fn fs_drop_shadow(in: VsOut) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let shadow_color = g.color_e;
+    let offset = vec2<f32>(g.v4.x, g.v4.y);
+    let radius = g.v4.z;
+    let shadow_opacity = g.v4.w;
+    let base = textureSample(tex, samp, uv);
+    let base_rgb = base.rgb * g.color_d.rgb;
+    let base_a = base.a * g.color_d.a;
+    var shadow = 0.0;
+    var wsum = 0.0;
+    let step = radius * 0.35;
+    for (var j: i32 = -3; j <= 3; j = j + 1) {
+        for (var i: i32 = -3; i <= 3; i = i + 1) {
+            let fi = f32(i);
+            let fj = f32(j);
+            let w = exp(-(fi * fi + fj * fj) * 0.18);
+            let off = offset + vec2<f32>(fi, fj) * step;
+            shadow = shadow + textureSample(tex, samp, uv - off).a * w;
+            wsum = wsum + w;
+        }
+    }
+    shadow = clamp(shadow / wsum, 0.0, 1.0) * shadow_opacity * g.color_d.a;
+    let out_a = base_a + shadow * (1.0 - base_a);
+    let out_rgb = (base_rgb * base_a + shadow_color.rgb * shadow * (1.0 - base_a))
+        / max(out_a, 1e-4);
+    return vec4<f32>(out_rgb, out_a * g.v3.z);
+}
+
+@fragment fn fs_gradient_map(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(tex, samp, in.uv);
+    let rgb = c.rgb * g.color_d.rgb;
+    let luma = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let mapped = mix(g.color_a.rgb, g.color_b.rgb, clamp(luma, 0.0, 1.0));
+    let amount = clamp(g.v0.x, 0.0, 1.0);
+    return vec4<f32>(
+        mix(rgb, mapped, amount),
+        c.a * g.color_d.a * g.v3.z,
+    );
+}
+
+@fragment fn fs_color_adjust(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(tex, samp, in.uv);
+    let brightness = g.v0.x;
+    let contrast = g.v0.y;
+    let saturation = g.v0.z;
+    var rgb = c.rgb * g.color_d.rgb;
+    rgb = rgb * brightness;
+    rgb = (rgb - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5);
+    let luma = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+    rgb = mix(vec3<f32>(luma), rgb, saturation);
+    let alpha = c.a * g.color_d.a * g.v3.z;
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(3.0)), alpha);
+}
+
 // ---------------------------------------------------------------------------
 // Global (post-processing) shaders
 // ---------------------------------------------------------------------------
@@ -296,6 +433,33 @@ fn hash21(p: vec2<f32>) -> f32 {
     let luma = dot(col.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let mapped = mix(col.rgb, mix(g.color_a.rgb, g.color_b.rgb, luma), g.v2.z);
     return vec4<f32>(mapped, 1.0);
+}
+
+@fragment fn fs_color_grading(in: VsOut) -> @location(0) vec4<f32> {
+    let col = textureSample(tex, samp, in.uv);
+    let brightness = g.v1.x;
+    let contrast = g.v1.y;
+    let saturation = g.v1.z;
+    let temperature = g.v1.w;
+    let tint = g.v2.x;
+    var rgb = col.rgb * brightness;
+    rgb = (rgb - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5);
+    let luma = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+    rgb = mix(vec3<f32>(luma), rgb, saturation);
+    // Positive temperature = warmer (red up, blue down); positive tint pushes
+    // green up / magenta down.
+    rgb = rgb + vec3<f32>(temperature * 0.12, tint * 0.06, -temperature * 0.12 - tint * 0.06);
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+@fragment fn fs_chromatic_aberration(in: VsOut) -> @location(0) vec4<f32> {
+    let amount = g.v0.x;
+    let angle = g.v0.y;
+    let dir = vec2<f32>(cos(angle), sin(angle)) * amount;
+    let r = textureSample(tex, samp, in.uv + dir).r;
+    let gc = textureSample(tex, samp, in.uv).g;
+    let b = textureSample(tex, samp, in.uv - dir).b;
+    return vec4<f32>(r, gc, b, 1.0);
 }
 
 @fragment fn fs_identity(in: VsOut) -> @location(0) vec4<f32> {

@@ -16,6 +16,8 @@ pub struct RasterImage {
     pub baseline: f32,
     /// Font ascent in pixels (text only).
     pub ascent: f32,
+    /// Non-fatal issues encountered while rasterizing (e.g. clamped sizes).
+    pub warnings: Vec<String>,
 }
 
 impl RasterImage {
@@ -26,6 +28,7 @@ impl RasterImage {
             rgba,
             baseline: 0.0,
             ascent: 0.0,
+            warnings: Vec::new(),
         }
     }
     pub fn size_f32(&self) -> (f32, f32) {
@@ -56,6 +59,12 @@ pub fn rasterize_svg(svg: &str, scale: f32) -> Result<RasterImage, String> {
     let scale = if scale > 0.0 { scale } else { 1.0 };
     let w = (size.width() * scale).ceil().max(1.0);
     let h = (size.height() * scale).ceil().max(1.0);
+    let mut warnings = Vec::new();
+    if w > 16384.0 || h > 16384.0 {
+        warnings.push(format!(
+            "SVG {w}×{h} exceeds the 16384 px texture limit and was clamped"
+        ));
+    }
     let width = w.min(16384.0) as u32;
     let height = h.min(16384.0) as u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
@@ -69,7 +78,9 @@ pub fn rasterize_svg(svg: &str, scale: f32) -> Result<RasterImage, String> {
     );
     let mut rgba = pixmap.take();
     un_premultiply(&mut rgba);
-    Ok(RasterImage::new(width, height, rgba))
+    let mut image = RasterImage::new(width, height, rgba);
+    image.warnings = warnings;
+    Ok(image)
 }
 
 /// Loads a raster image (PNG/JPEG/WebP) or SVG file (`.svg` extension).
@@ -104,7 +115,7 @@ struct FontSet {
     db: Arc<fontdb::Database>,
     primary: FontVec,
     fallbacks: Vec<FontVec>,
-    fallback_tried: [bool; 2],
+    fallback_tried: Vec<bool>,
 }
 
 struct GlyphRaster {
@@ -164,11 +175,12 @@ fn build_font_set(font_path: &str, monospace: bool) -> Option<FontSet> {
         }
     }
     let primary = primary?;
+    let fallback_tried = vec![false; FALLBACK_FAMILIES.len()];
     Some(FontSet {
         db,
         primary,
         fallbacks: Vec::new(),
-        fallback_tried: [false; 2],
+        fallback_tried,
     })
 }
 
@@ -280,18 +292,16 @@ fn system_db() -> Arc<fontdb::Database> {
     .clone()
 }
 
+type SharedFontSet = std::rc::Rc<std::cell::RefCell<FontSet>>;
+type FontCache = std::collections::HashMap<(String, bool), SharedFontSet>;
+
 /// Loaded font sets, cached per thread. Fallback faces load lazily on the first
 /// missing glyph, so startup only reads the primary face.
-fn cached_font_set(
-    font_path: &str,
-    monospace: bool,
-) -> Option<std::rc::Rc<std::cell::RefCell<FontSet>>> {
+fn cached_font_set(font_path: &str, monospace: bool) -> Option<SharedFontSet> {
     use std::cell::RefCell;
-    use std::collections::HashMap;
     use std::rc::Rc;
     thread_local! {
-        static CACHE: RefCell<HashMap<(String, bool), Rc<RefCell<FontSet>>>> =
-            RefCell::new(HashMap::new());
+        static CACHE: RefCell<FontCache> = RefCell::new(FontCache::new());
     }
     let key = (font_path.trim().to_string(), monospace);
     CACHE.with(|cache| {
@@ -333,7 +343,6 @@ pub fn rasterize_text(layer: &Layer) -> Result<RasterImage, String> {
     let mut fs = font_set.borrow_mut();
     let (ascent, raw_line_height) = fs.line_metrics(font_size);
     let line_height = raw_line_height.max(font_size * 0.95).max(1.0);
-    let pad = (font_size * 0.35).ceil() + 4.0;
 
     // Split lines, keeping empty lines.
     let lines: Vec<&str> = text.split('\n').collect();
@@ -348,8 +357,29 @@ pub fn rasterize_text(layer: &Layer) -> Result<RasterImage, String> {
     let widest = line_widths.iter().cloned().fold(0.0f32, f32::max);
     let block_w = widest.max(1.0);
     let block_h = (lines.len() as f32) * line_height;
-    let img_w = (block_w + pad * 2.0).ceil().min(8192.0) as u32;
-    let img_h = (block_h + pad * 2.0).ceil().min(8192.0) as u32;
+    // Extra padding leaves room for outline/glow/drop-shadow shaders. The
+    // drop-shadow offsets/radius are UV fractions of the rasterized texture, so
+    // approximate how many pixels they cover from the text block size.
+    let mut pad = (font_size * 0.35).ceil() + 4.0;
+    if wp_core::shaders::normalize_layer_shader(&layer.shader_path) == "drop_shadow" {
+        let def = wp_core::shaders::layer_def("drop_shadow");
+        let p = |name: &str| wp_core::shaders::layer_param_f32(layer, def, name);
+        let reach = p("offset_x").abs().max(p("offset_y").abs()) + p("radius") * 1.2;
+        let approx = block_w.max(block_h).max(font_size);
+        pad += (reach * approx).ceil();
+    }
+    let want_w = (block_w + pad * 2.0).ceil();
+    let want_h = (block_h + pad * 2.0).ceil();
+    let mut warnings = Vec::new();
+    const MAX_TEXT_TEX: f32 = 8192.0;
+    if want_w > MAX_TEXT_TEX || want_h > MAX_TEXT_TEX {
+        warnings.push(format!(
+            "text layer {:.0}×{:.0} px exceeds the {MAX_TEXT_TEX:.0} px texture limit and was clamped",
+            want_w, want_h
+        ));
+    }
+    let img_w = want_w.min(MAX_TEXT_TEX) as u32;
+    let img_h = want_h.min(MAX_TEXT_TEX) as u32;
     let mut rgba = vec![255u8; (img_w * img_h * 4) as usize];
     for px in rgba.chunks_exact_mut(4) {
         px[3] = 0;
@@ -391,6 +421,7 @@ pub fn rasterize_text(layer: &Layer) -> Result<RasterImage, String> {
         rgba,
         baseline: pad + ascent,
         ascent,
+        warnings,
     })
 }
 
@@ -404,5 +435,161 @@ pub fn refresh_device_info_layers(project: &mut wp_core::Project) {
                 layer.text = text.clone();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ink_bbox(img: &RasterImage) -> Option<(u32, u32, u32, u32)> {
+        ink_bbox_rows(img, 0, img.height)
+    }
+
+    fn ink_bbox_rows(img: &RasterImage, y0: u32, y1: u32) -> Option<(u32, u32, u32, u32)> {
+        let mut bbox: Option<(u32, u32, u32, u32)> = None;
+        for y in y0..y1.min(img.height) {
+            for x in 0..img.width {
+                let a = img.rgba[((y * img.width + x) * 4 + 3) as usize];
+                if a > 0 {
+                    bbox = Some(match bbox {
+                        None => (x, y, x, y),
+                        Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                    });
+                }
+            }
+        }
+        bbox
+    }
+
+    #[test]
+    fn un_premultiply_recovers_straight_alpha() {
+        // half-transparent orange, premultiplied: (128, 64, 32, 128)
+        let mut rgba = vec![128u8, 64, 32, 128];
+        un_premultiply(&mut rgba);
+        assert_eq!(&rgba[0..4], &[255, 128, 64, 128]);
+        let mut clear = vec![99u8, 88, 77, 0];
+        un_premultiply(&mut clear);
+        assert_eq!(&clear[0..4], &[0, 0, 0, 0]);
+        let mut opaque = vec![10u8, 20, 30, 255];
+        un_premultiply(&mut opaque);
+        assert_eq!(&opaque[0..4], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn rasterize_svg_scales_by_four_and_keeps_colour() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="5" viewBox="0 0 10 5">
+            <rect x="0" y="0" width="10" height="5" fill="#ff8040"/>
+        </svg>"##;
+        let img = rasterize_svg(svg, 4.0).expect("svg renders");
+        assert_eq!((img.width, img.height), (40, 20));
+        assert!(img.warnings.is_empty());
+        let px = &img.rgba[(10 * 40 + 20) * 4..][..4];
+        assert_eq!(px[3], 255);
+        assert!(px[0] > 240 && (120..=136).contains(&px[1]) && (56..=72).contains(&px[2]));
+        // Bad SVG is an error, not a panic.
+        assert!(rasterize_svg("<svg", 4.0).is_err());
+    }
+
+    #[test]
+    fn rasterize_svg_warns_when_clamped() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="5000" height="2" viewBox="0 0 5000 2">
+            <rect width="5000" height="2" fill="#123456"/>
+        </svg>"##;
+        let img = rasterize_svg(svg, 4.0).expect("clamped svg still renders");
+        assert_eq!(img.width, 16384);
+        assert_eq!(img.warnings.len(), 1);
+        assert!(img.warnings[0].contains("clamped"));
+    }
+
+    #[test]
+    fn align_offset_matches_alignment_modes() {
+        assert_eq!(align_offset(40.0, 100.0, "left"), 0.0);
+        assert_eq!(align_offset(40.0, 100.0, "center"), 30.0);
+        assert_eq!(align_offset(40.0, 100.0, "right"), 60.0);
+        assert_eq!(align_offset(40.0, 100.0, "anything-else"), 0.0);
+    }
+
+    #[test]
+    fn rasterize_text_draws_ink_and_reports_metrics() {
+        let mut layer = Layer::text_layer("Hg");
+        layer.font_size = 64;
+        let Ok(img) = rasterize_text(&layer) else {
+            // No usable system font (non-macOS CI without fonts): skip.
+            return;
+        };
+        assert!(img.width > 40 && img.height > 40);
+        assert!(img.baseline > 0.0 && img.baseline < img.height as f32);
+        assert!(img.ascent > 0.0);
+        assert!(img.warnings.is_empty());
+        assert!(ink_bbox(&img).is_some(), "text should leave ink");
+    }
+
+    #[test]
+    fn rasterize_text_honours_horizontal_alignment() {
+        let mut left = Layer::text_layer("I\nWWWWWWWW");
+        left.font_size = 48;
+        left.h_align = "left".into();
+        let mut center = left.clone();
+        center.h_align = "center".into();
+        let (Ok(a), Ok(b)) = (rasterize_text(&left), rasterize_text(&center)) else {
+            return;
+        };
+        let top = a.height / 2;
+        let bbox_a = ink_bbox_rows(&a, 0, top).expect("top line ink");
+        let bbox_b = ink_bbox_rows(&b, 0, top).expect("top line ink");
+        // Width is the same; the short top line shifts right in center mode.
+        assert_eq!(a.width, b.width);
+        assert!(
+            bbox_b.0 > bbox_a.0,
+            "center aligned short line starts further right ({} vs {})",
+            bbox_b.0,
+            bbox_a.0
+        );
+    }
+
+    #[test]
+    fn rasterize_text_warns_instead_of_silently_truncating_oversized_text() {
+        let mut layer = Layer::text_layer(&"\n".repeat(17));
+        layer.font_size = 1024;
+        let Ok(img) = rasterize_text(&layer) else {
+            return;
+        };
+        assert_eq!(img.height, 8192);
+        assert_eq!(img.warnings.len(), 1);
+        assert!(img.warnings[0].contains("clamped"));
+    }
+
+    #[test]
+    fn drop_shadow_increases_text_padding() {
+        let mut plain = Layer::text_layer("Shadow");
+        plain.font_size = 64;
+        let mut shadow = plain.clone();
+        shadow.shader_path = "res://shaders/drop_shadow.gdshader".into();
+        shadow.set_f32_param("offset_x", 0.05);
+        shadow.set_f32_param("offset_y", 0.08);
+        shadow.set_f32_param("radius", 0.03);
+        let (Ok(a), Ok(b)) = (rasterize_text(&plain), rasterize_text(&shadow)) else {
+            return;
+        };
+        assert!(
+            b.width > a.width && b.height > a.height,
+            "drop_shadow padding: {:?}x{:?} vs {:?}x{:?}",
+            a.width,
+            a.height,
+            b.width,
+            b.height
+        );
+        assert!(b.warnings.is_empty());
+    }
+
+    #[test]
+    fn empty_text_rasterizes_without_panicking() {
+        let mut layer = Layer::text_layer("");
+        layer.font_size = 4;
+        let Ok(img) = rasterize_text(&layer) else {
+            return;
+        };
+        assert!(img.width >= 1 && img.height >= 1);
     }
 }

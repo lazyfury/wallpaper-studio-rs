@@ -29,6 +29,7 @@ pub struct Slider {
 }
 
 impl Slider {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         theme: &'static dyn Theme,
         label: impl Into<String>,
@@ -326,8 +327,6 @@ impl Component for IconButton {
             let bg = if primary {
                 if state.pressed {
                     palette.accent.with_alpha(0.85)
-                } else if state.hovered {
-                    palette.accent
                 } else {
                     palette.accent
                 }
