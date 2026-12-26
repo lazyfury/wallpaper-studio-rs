@@ -63,6 +63,14 @@ struct VsOut {
     return out;
 }
 
+// Isometric canvas coordinates centered at (0, 0): one unit equals the shorter
+// canvas side, so equal X/Y distances correspond to equal screen pixels
+// regardless of the canvas aspect ratio. Keeps circles round and cells square.
+fn iso_uv(uv: vec2<f32>, res: vec2<f32>) -> vec2<f32> {
+    let min_dim = max(min(res.x, res.y), 1.0);
+    return (uv * res - res * 0.5) / min_dim;
+}
+
 // ---------------------------------------------------------------------------
 // Background shaders
 // ---------------------------------------------------------------------------
@@ -74,7 +82,10 @@ struct VsOut {
         return vec4<f32>(g.color_a.rgb * op, 1.0);
     }
     if (kind > 1.5) {
-        let t = clamp(distance(in.uv, vec2<f32>(0.5)) * 2.0, 0.0, 1.0);
+        // Circular radial gradient in pixel space (reaches color_b at corners).
+        let p = (in.uv - vec2<f32>(0.5)) * g.v3.xy;
+        let radius = max(length(g.v3.xy * 0.5), 1.0);
+        let t = clamp(length(p) / radius, 0.0, 1.0);
         return vec4<f32>(mix(g.color_a.rgb, g.color_b.rgb, t) * op, 1.0);
     }
     let angle = g.v0.x;
@@ -84,7 +95,7 @@ struct VsOut {
 }
 
 @fragment fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
-    var uv = in.uv - vec2<f32>(0.5);
+    var uv = iso_uv(in.uv, g.v3.xy);
     let angle = g.v0.x;
     let scale = g.v0.y;
     let c = cos(angle);
@@ -114,7 +125,7 @@ struct VsOut {
 }
 
 @fragment fn fs_dots(in: VsOut) -> @location(0) vec4<f32> {
-    var p = in.uv - vec2<f32>(0.5);
+    var p = iso_uv(in.uv, g.v3.xy);
     let angle = g.v0.x;
     let scale = g.v0.y;
     let c = cos(angle);
@@ -168,7 +179,7 @@ fn fbm(x0: vec2<f32>) -> f32 {
 }
 
 @fragment fn fs_starfield(in: VsOut) -> @location(0) vec4<f32> {
-    var p = in.uv - vec2<f32>(0.5);
+    var p = iso_uv(in.uv, g.v3.xy);
     let angle = g.v0.x;
     let scale = g.v0.y;
     let time = g.v0.z;
@@ -192,7 +203,7 @@ fn fbm(x0: vec2<f32>) -> f32 {
 }
 
 @fragment fn fs_conic_gradient(in: VsOut) -> @location(0) vec4<f32> {
-    let p = in.uv - vec2<f32>(0.5);
+    let p = iso_uv(in.uv, g.v3.xy);
     let ang = atan2(p.y, p.x) + g.v0.x;
     let repeat = max(g.v2.x, 1.0);
     let t = fract(ang / 6.2831853 * repeat);
@@ -202,7 +213,7 @@ fn fbm(x0: vec2<f32>) -> f32 {
 }
 
 @fragment fn fs_waves(in: VsOut) -> @location(0) vec4<f32> {
-    var p = in.uv - vec2<f32>(0.5);
+    var p = iso_uv(in.uv, g.v3.xy);
     let angle = g.v0.x;
     let scale = g.v0.y;
     let amplitude = g.v2.x;
@@ -222,7 +233,7 @@ fn fbm(x0: vec2<f32>) -> f32 {
 }
 
 @fragment fn fs_grid(in: VsOut) -> @location(0) vec4<f32> {
-    var p = in.uv - vec2<f32>(0.5);
+    var p = iso_uv(in.uv, g.v3.xy);
     let angle = g.v0.x;
     let scale = g.v0.y;
     let line_ratio = g.v2.x;
