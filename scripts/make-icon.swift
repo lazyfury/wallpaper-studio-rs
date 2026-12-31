@@ -1,10 +1,17 @@
 #!/usr/bin/env swift
 // Generates AppIcon.icns for Wallpaper Studio.
 // Usage: swift scripts/make-icon.swift [output.icns]
+//
+// Flat, minimal landscape mark: warm paper tile, coral sun and three solid
+// layered hills (no neon/aurora gradient).
 import Foundation
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+
+func color(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> CGColor {
+    CGColor(red: r, green: g, blue: b, alpha: a)
+}
 
 func makeMaster() -> CGImage {
     let size = 1024
@@ -18,80 +25,79 @@ func makeMaster() -> CGImage {
     // macOS-style rounded square with padding.
     let tile = CGRect(x: 100, y: 100, width: 824, height: 824)
     let tilePath = CGPath(roundedRect: tile, cornerWidth: 185, cornerHeight: 185, transform: nil)
+    ctx.saveGState()
     ctx.addPath(tilePath)
     ctx.clip()
 
-    // Base night gradient.
-    let base = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            CGColor(red: 0.04, green: 0.06, blue: 0.15, alpha: 1),
-            CGColor(red: 0.09, green: 0.08, blue: 0.27, alpha: 1),
-            CGColor(red: 0.03, green: 0.11, blue: 0.23, alpha: 1),
-        ] as CFArray,
-        locations: [0.0, 0.55, 1.0]
-    )!
-    ctx.drawLinearGradient(
-        base,
-        start: CGPoint(x: 512, y: 0), end: CGPoint(x: 512, y: 1024),
-        options: []
-    )
-
-    // Aurora glows.
-    func glow(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat, _ color: (CGFloat, CGFloat, CGFloat), _ alpha: CGFloat) {
-        let grad = CGGradient(
-            colorsSpace: cs,
-            colors: [
-                CGColor(red: color.0, green: color.1, blue: color.2, alpha: alpha),
-                CGColor(red: color.0, green: color.1, blue: color.2, alpha: 0),
-            ] as CFArray,
-            locations: [0.0, 1.0]
-        )!
-        ctx.drawRadialGradient(
-            grad,
-            startCenter: CGPoint(x: x, y: y), startRadius: 0,
-            endCenter: CGPoint(x: x, y: y), endRadius: r,
-            options: []
-        )
-    }
-    glow(230, 800, 560, (0.55, 0.26, 0.96), 0.90)
-    glow(820, 640, 500, (0.05, 0.80, 0.90), 0.72)
-    glow(500, 140, 480, (1.00, 0.24, 0.55), 0.62)
-    glow(760, 280, 360, (1.00, 0.55, 0.20), 0.35)
-
-    // Picture frame.
-    let frame = CGRect(x: 262, y: 312, width: 500, height: 400)
-    let framePath = CGPath(roundedRect: frame, cornerWidth: 42, cornerHeight: 42, transform: nil)
-    ctx.addPath(framePath)
-    ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.94))
-    ctx.setLineWidth(30)
-    ctx.setLineJoin(.round)
-    ctx.strokePath()
-
-    // Scene inside the frame.
-    ctx.saveGState()
-    let inner = CGRect(x: 277, y: 327, width: 470, height: 370)
-    ctx.addPath(CGPath(roundedRect: inner, cornerWidth: 27, cornerHeight: 27, transform: nil))
-    ctx.clip()
+    // Warm paper base (flat solid colour).
+    ctx.setFillColor(color(0.957, 0.937, 0.898))
+    ctx.fill(tile)
 
     // Sun.
-    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.95))
-    ctx.fillEllipse(in: CGRect(x: 606, y: 550, width: 92, height: 92))
+    ctx.setFillColor(color(0.941, 0.412, 0.227))
+    ctx.fillEllipse(in: CGRect(x: 532, y: 512, width: 256, height: 256))
 
-    // Mountains.
-    let mountains = CGMutablePath()
-    mountains.move(to: CGPoint(x: 250, y: 300))
-    mountains.addLine(to: CGPoint(x: 420, y: 505))
-    mountains.addLine(to: CGPoint(x: 530, y: 410))
-    mountains.addLine(to: CGPoint(x: 660, y: 540))
-    mountains.addLine(to: CGPoint(x: 780, y: 390))
-    mountains.addLine(to: CGPoint(x: 780, y: 300))
-    mountains.closeSubpath()
-    ctx.addPath(mountains)
-    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.90))
+    // Back hill (sage).
+    let back = CGMutablePath()
+    back.move(to: CGPoint(x: 100, y: 438))
+    back.addCurve(
+        to: CGPoint(x: 540, y: 468),
+        control1: CGPoint(x: 255, y: 378),
+        control2: CGPoint(x: 400, y: 520)
+    )
+    back.addCurve(
+        to: CGPoint(x: 924, y: 430),
+        control1: CGPoint(x: 690, y: 425),
+        control2: CGPoint(x: 820, y: 372)
+    )
+    back.addLine(to: CGPoint(x: 924, y: 100))
+    back.addLine(to: CGPoint(x: 100, y: 100))
+    back.closeSubpath()
+    ctx.addPath(back)
+    ctx.setFillColor(color(0.663, 0.769, 0.714))
     ctx.fillPath()
-    ctx.restoreGState()
 
+    // Middle hill (muted teal).
+    let middle = CGMutablePath()
+    middle.move(to: CGPoint(x: 100, y: 345))
+    middle.addCurve(
+        to: CGPoint(x: 555, y: 378),
+        control1: CGPoint(x: 240, y: 318),
+        control2: CGPoint(x: 395, y: 425)
+    )
+    middle.addCurve(
+        to: CGPoint(x: 924, y: 320),
+        control1: CGPoint(x: 690, y: 340),
+        control2: CGPoint(x: 805, y: 265)
+    )
+    middle.addLine(to: CGPoint(x: 924, y: 100))
+    middle.addLine(to: CGPoint(x: 100, y: 100))
+    middle.closeSubpath()
+    ctx.addPath(middle)
+    ctx.setFillColor(color(0.369, 0.580, 0.537))
+    ctx.fillPath()
+
+    // Foreground hill (deep pine).
+    let front = CGMutablePath()
+    front.move(to: CGPoint(x: 100, y: 238))
+    front.addCurve(
+        to: CGPoint(x: 520, y: 286),
+        control1: CGPoint(x: 235, y: 214),
+        control2: CGPoint(x: 370, y: 328)
+    )
+    front.addCurve(
+        to: CGPoint(x: 924, y: 222),
+        control1: CGPoint(x: 675, y: 250),
+        control2: CGPoint(x: 800, y: 180)
+    )
+    front.addLine(to: CGPoint(x: 924, y: 100))
+    front.addLine(to: CGPoint(x: 100, y: 100))
+    front.closeSubpath()
+    ctx.addPath(front)
+    ctx.setFillColor(color(0.118, 0.231, 0.227))
+    ctx.fillPath()
+
+    ctx.restoreGState()
     return ctx.makeImage()!
 }
 
