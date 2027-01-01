@@ -102,11 +102,14 @@ icon!(
     r##"<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>"##
 );
 
-/// All icons, for parser unit tests.
+/// All icons, for the texture cache and parser unit tests.
 pub const ALL: &[(&str, &str)] = &[
     ("play", PLAY),
+    ("undo", UNDO),
+    ("redo", REDO),
     ("pause", PAUSE),
     ("sparkles", SPARKLES),
+    ("shuffle", SHUFFLE),
     ("moon", MOON),
     ("sun", SUN),
     ("folder", FOLDER),
@@ -122,6 +125,12 @@ pub const ALL: &[(&str, &str)] = &[
     ("layers", LAYERS),
     ("chevron-left", CHEVRON_LEFT),
     ("chevron-right", CHEVRON_RIGHT),
+    ("home", HOME),
     ("frame", FRAME),
     ("info", INFO),
 ];
+
+/// Index of a built-in icon in [`ALL`] (used to key its raster texture).
+pub fn index_of(svg: &str) -> Option<usize> {
+    ALL.iter().position(|(_, source)| *source == svg)
+}

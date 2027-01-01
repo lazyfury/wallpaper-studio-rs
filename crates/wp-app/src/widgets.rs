@@ -2,10 +2,11 @@
 //! icon-button.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use igui_components::{Component, Spec, Text};
 use igui_core::{Color as IColor, Cursor, Edges, Rect, Size, Vec2};
-use igui_render::{Paint, PaintContext, TextAlign};
+use igui_render::{Paint, PaintContext, TextAlign, TextureId};
 use igui_svg::SvgDocument;
 use igui_theme::{Theme, Tone};
 use igui_ui::{
@@ -157,10 +158,42 @@ impl Component for Slider {
 // SVG icon
 // ---------------------------------------------------------------------------
 
+/// Rasterized icon texture ids start here (preview is 1, gallery is 100..).
+const ICON_TEX_BASE: u32 = 1000;
+/// Logical icon sizes emitted by the UI; each icon gets one texture per slot.
+pub const ICON_SIZES: [f32; 4] = [12.0, 13.0, 14.0, 16.0];
+
+static ICON_TEXTURES_READY: AtomicBool = AtomicBool::new(false);
+
+/// Called once the rasterized icon textures have been registered on the GPU.
+pub fn set_icon_textures_ready(ready: bool) {
+    ICON_TEXTURES_READY.store(ready, Ordering::Relaxed);
+}
+
+fn icon_textures_ready() -> bool {
+    ICON_TEXTURES_READY.load(Ordering::Relaxed)
+}
+
+fn icon_slot(size: f32) -> Option<usize> {
+    ICON_SIZES
+        .iter()
+        .position(|slot| (*slot - size).abs() < 0.25)
+}
+
+/// Texture id for a built-in icon at `size`, or `None` when that size uses
+/// the vector fallback.
+pub fn icon_texture_id(icon_index: usize, size: f32) -> Option<TextureId> {
+    let slot = icon_slot(size)?;
+    Some(TextureId::new(
+        ICON_TEX_BASE + (icon_index * ICON_SIZES.len() + slot) as u32,
+    ))
+}
+
 pub struct SvgIcon {
     spec: Spec,
     theme: &'static dyn Theme,
     doc: SvgDocument,
+    icon_index: Option<usize>,
     size: f32,
     color: Option<IColor>,
     tone: Tone,
@@ -168,18 +201,28 @@ pub struct SvgIcon {
 
 impl SvgIcon {
     pub fn new(theme: &'static dyn Theme, svg: &str) -> Self {
-        Self::from_doc(theme, parse_icon(svg))
+        Self::from_parts(theme, parse_icon(svg), crate::icons::index_of(svg))
     }
 
     pub fn from_doc(theme: &'static dyn Theme, doc: SvgDocument) -> Self {
+        Self::from_parts(theme, doc, None)
+    }
+
+    fn from_parts(theme: &'static dyn Theme, doc: SvgDocument, icon_index: Option<usize>) -> Self {
         Self {
             spec: Spec::leaf(),
             theme,
             doc,
+            icon_index,
             size: 14.0,
             color: None,
             tone: Tone::Default,
         }
+    }
+
+    fn with_icon_index(mut self, icon_index: Option<usize>) -> Self {
+        self.icon_index = icon_index;
+        self
     }
 
     pub fn size(mut self, size: f32) -> Self {
@@ -224,6 +267,7 @@ impl Component for SvgIcon {
         let theme = self.theme;
         let size = self.size.max(4.0);
         let doc = self.doc.clone();
+        let icon_index = self.icon_index;
         let color = self.color.unwrap_or_else(|| self.tone.color(theme));
         self.spec.data.min_size = Size::new(size, size);
         self.spec.data.mouse_filter = MouseFilter::Ignore;
@@ -239,6 +283,12 @@ impl Component for SvgIcon {
                     ),
                     Size::splat(side),
                 );
+                if icon_textures_ready() {
+                    if let Some(texture) = icon_index.and_then(|i| icon_texture_id(i, size)) {
+                        ctx.draw_image(texture, target, None, Paint::solid(color));
+                        return;
+                    }
+                }
                 doc.draw(ctx, target, color);
             },
         ));
@@ -253,6 +303,7 @@ pub struct IconButton {
     spec: Spec,
     theme: &'static dyn Theme,
     doc: SvgDocument,
+    icon_index: Option<usize>,
     label: Option<String>,
     primary: bool,
     danger: bool,
@@ -267,6 +318,7 @@ impl IconButton {
             spec: Spec::leaf(),
             theme,
             doc: parse_icon(svg),
+            icon_index: crate::icons::index_of(svg),
             label: label.map(|s| s.to_string()),
             primary: false,
             danger: false,
@@ -363,6 +415,7 @@ impl Component for IconButton {
         };
         self.spec.child(
             SvgIcon::from_doc(theme, self.doc.clone())
+                .with_icon_index(self.icon_index)
                 .size(self.icon_size)
                 .color(icon_color),
         );
@@ -931,6 +984,18 @@ mod tests {
                 IColor::WHITE,
             );
             assert!(!ctx.into_draw_list().is_empty(), "icon {name} drew nothing");
+        }
+    }
+
+    #[test]
+    fn icon_texture_ids_are_unique_and_unknown_sizes_fall_back() {
+        let mut seen = std::collections::HashSet::new();
+        for (index, _) in crate::icons::ALL.iter().enumerate() {
+            for size in ICON_SIZES {
+                let id = icon_texture_id(index, size).expect("known icon size has a texture");
+                assert!(seen.insert(id.raw()), "duplicate icon texture id {id:?}");
+            }
+            assert!(icon_texture_id(index, 17.5).is_none());
         }
     }
 

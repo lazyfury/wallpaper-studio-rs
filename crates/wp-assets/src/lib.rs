@@ -83,6 +83,28 @@ pub fn rasterize_svg(svg: &str, scale: f32) -> Result<RasterImage, String> {
     Ok(image)
 }
 
+/// Rasterizes an SVG string to an exact pixel size, upscaling/downscaling the
+/// document uniformly to fill `width` x `height`.
+pub fn rasterize_svg_sized(svg: &str, width: u32, height: u32) -> Result<RasterImage, String> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let options = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_str(svg, &options).map_err(|e| format!("SVG parse: {e}"))?;
+    let size = tree.size();
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| "SVG: cannot allocate pixmap".to_string())?;
+    let sx = width as f32 / size.width().max(1e-6);
+    let sy = height as f32 / size.height().max(1e-6);
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(sx, sy),
+        &mut pixmap.as_mut(),
+    );
+    let mut rgba = pixmap.take();
+    un_premultiply(&mut rgba);
+    Ok(RasterImage::new(width, height, rgba))
+}
+
 /// Loads a raster image (PNG/JPEG/WebP) or SVG file (`.svg` extension).
 /// Embedded `svg_source` takes precedence, matching the original renderer.
 pub fn rasterize_layer_image(layer: &Layer) -> Result<RasterImage, String> {
@@ -482,6 +504,20 @@ mod tests {
         let mut opaque = vec![10u8, 20, 30, 255];
         un_premultiply(&mut opaque);
         assert_eq!(&opaque[0..4], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn rasterize_svg_sized_uses_exact_dimensions_and_antialiases() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+            <path d="M2 2 L22 22" stroke="#ffffff" stroke-width="2"/>
+        </svg>"##;
+        let img = rasterize_svg_sized(svg, 24, 24).expect("svg renders");
+        assert_eq!((img.width, img.height), (24, 24));
+        assert!(
+            img.rgba.chunks_exact(4).any(|px| px[3] > 0 && px[3] < 255),
+            "expected partially transparent antialiased edge pixels"
+        );
+        assert!(rasterize_svg_sized("<svg", 24, 24).is_err());
     }
 
     #[test]

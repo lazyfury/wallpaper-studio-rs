@@ -32,7 +32,10 @@ use wp_render::{geometry_for_layer, hit_test, Compositor};
 
 use crate::design;
 use crate::icons;
-use crate::widgets::{ColorPicker, ColorSwatch, Hsva, IconButton, Slider, SvgIcon};
+use crate::widgets::{
+    icon_texture_id, set_icon_textures_ready, ColorPicker, ColorSwatch, Hsva, IconButton, Slider,
+    SvgIcon, ICON_SIZES,
+};
 
 const PREVIEW_TEX: TextureId = TextureId::new(1);
 /// Gallery thumbnails use TextureIds 100..100+library_len.
@@ -394,6 +397,8 @@ pub struct StudioApp {
     editor_scroll: ScrollViewState,
     home_scroll: ScrollViewState,
     thumbnails_uploaded: bool,
+    icons_dpr: f32,
+    icons_backend: usize,
 }
 
 impl StudioApp {
@@ -424,6 +429,8 @@ impl StudioApp {
             editor_scroll: ScrollViewState::new(),
             home_scroll: ScrollViewState::new(),
             thumbnails_uploaded: false,
+            icons_dpr: 0.0,
+            icons_backend: 0,
         }
     }
 }
@@ -3030,6 +3037,49 @@ impl StudioApp {
         }
     }
 
+    fn ensure_icon_textures(&mut self, backend: Option<&SharedBackend>) {
+        let Some(backend) = backend else {
+            return;
+        };
+        let dpr = self.dpr.max(1.0);
+        let backend_ptr = std::rc::Rc::as_ptr(backend) as usize;
+        if self.icons_dpr > 0.0
+            && (self.icons_dpr - dpr).abs() < 0.01
+            && self.icons_backend == backend_ptr
+        {
+            return;
+        }
+        let mut uploaded = true;
+        let mut b = backend.borrow_mut();
+        for (index, (_, svg)) in crate::icons::ALL.iter().enumerate() {
+            // Icons use `stroke="currentColor"`; rasterize them white and let
+            // DrawImage tint them with the current theme colour.
+            let white = svg.replace("currentColor", "#ffffff");
+            for size in ICON_SIZES {
+                let px = (size * dpr).round().max(1.0) as u32;
+                let Some(id) = icon_texture_id(index, size) else {
+                    continue;
+                };
+                match wp_assets::rasterize_svg_sized(&white, px, px) {
+                    Ok(image) => {
+                        if b.register_texture(id, image.width, image.height, &image.rgba)
+                            .is_err()
+                        {
+                            uploaded = false;
+                        }
+                    }
+                    Err(_) => uploaded = false,
+                }
+            }
+        }
+        drop(b);
+        if uploaded {
+            self.icons_dpr = dpr;
+            self.icons_backend = backend_ptr;
+            set_icon_textures_ready(true);
+        }
+    }
+
     fn ensure_compositor(&mut self, backend: Option<&SharedBackend>) -> bool {
         let Some(backend) = backend else {
             return self.compositor.is_some();
@@ -3538,6 +3588,12 @@ impl AppLogic for StudioApp {
     fn update(&mut self, ctx: &FrameContext<'_>) {
         self.sync_theme();
         self.overlays.update(ctx.delta());
+        self.dpr = ctx
+            .service::<SharedWindowState>()
+            .map(|state| state.borrow().scale_factor.max(1.0) as f32)
+            .unwrap_or(self.dpr);
+        let backend = ctx.service::<SharedBackend>();
+        self.ensure_icon_textures(backend);
         // 0. Sync the hex input when the colour picker changed a colour.
         if self.shared.borrow().picker_changed {
             self.shared.borrow_mut().picker_changed = false;
@@ -3641,10 +3697,6 @@ impl AppLogic for StudioApp {
         }
 
         // 6. Render preview (Editor) or gallery thumbnails (Home).
-        self.dpr = ctx
-            .service::<SharedWindowState>()
-            .map(|state| state.borrow().scale_factor.max(1.0) as f32)
-            .unwrap_or(self.dpr);
         if self.page == Page::Home {
             if !self.thumbnails_uploaded {
                 let backend = ctx.service::<SharedBackend>().cloned();
