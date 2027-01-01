@@ -3031,12 +3031,16 @@ impl StudioApp {
     }
 
     fn ensure_compositor(&mut self, backend: Option<&SharedBackend>) -> bool {
+        let Some(backend) = backend else {
+            return self.compositor.is_some();
+        };
+        // Linux compositors/GPU drivers have shown MSAA 4x rendering issues,
+        // so the editor runs its igui pass single-sampled there.
+        #[cfg(target_os = "linux")]
+        backend.borrow_mut().set_msaa_samples(1);
         if self.compositor.is_some() {
             return true;
         }
-        let Some(backend) = backend else {
-            return false;
-        };
         let (device, queue) = {
             let b = backend.borrow();
             (b.device().clone(), b.queue().clone())
