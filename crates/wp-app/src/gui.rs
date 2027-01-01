@@ -1,7 +1,10 @@
 //! The igui editor application: preview, inspector, layer list and toolbar.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 use igui_app::{App, AppConfig, AppLogic, EventContext, FrameContext, InitContext};
@@ -66,6 +69,17 @@ enum Request {
     SetWallpaper,
     AddImage(bool), // true = logo
     PickTexture(usize),
+}
+
+/// A file chooser action, run on a worker thread on Linux so the portal
+/// dialog does not block the winit event loop.
+#[derive(Clone, Debug)]
+enum FileAction {
+    Open,
+    Save { default_name: String },
+    Export { png: bool },
+    AddImage { logo: bool },
+    PickTexture { idx: usize },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -399,6 +413,8 @@ pub struct StudioApp {
     thumbnails_uploaded: bool,
     icons_dpr: f32,
     icons_backend: usize,
+    #[cfg(target_os = "linux")]
+    pending_dialog: Option<Receiver<(FileAction, Option<PathBuf>)>>,
 }
 
 impl StudioApp {
@@ -431,6 +447,8 @@ impl StudioApp {
             thumbnails_uploaded: false,
             icons_dpr: 0.0,
             icons_backend: 0,
+            #[cfg(target_os = "linux")]
+            pending_dialog: None,
         }
     }
 }
@@ -2669,6 +2687,78 @@ fn drain_menu_action(shared: &Rc<RefCell<Shared>>) -> bool {
 // AppLogic
 // ---------------------------------------------------------------------------
 
+/// Runs the xdg-portal file chooser off the UI thread. The blocking
+/// `FileDialog` parks the winit loop while the desktop's chooser is open, so
+/// the compositor's ping goes unanswered and the window is reported as
+/// "not responding".
+#[cfg(target_os = "linux")]
+fn spawn_file_dialog(action: FileAction) -> Receiver<(FileAction, Option<PathBuf>)> {
+    let (tx, rx) = mpsc::channel();
+    let thread_action = action.clone();
+    std::thread::spawn(move || {
+        let handle = match &thread_action {
+            FileAction::Open => pollster::block_on(
+                rfd::AsyncFileDialog::new()
+                    .add_filter("Wallpaper project", &["json"])
+                    .set_title("Open wallpaper project")
+                    .pick_file(),
+            ),
+            FileAction::Save { default_name } => pollster::block_on(
+                rfd::AsyncFileDialog::new()
+                    .add_filter("Wallpaper project", &["json"])
+                    .set_file_name(default_name)
+                    .set_title("Save wallpaper project")
+                    .save_file(),
+            ),
+            FileAction::Export { png } => {
+                let ext = if *png { "png" } else { "jpg" };
+                pollster::block_on(
+                    rfd::AsyncFileDialog::new()
+                        .add_filter(if *png { "PNG image" } else { "JPEG image" }, &[ext])
+                        .set_file_name(format!("wallpaper.{ext}"))
+                        .set_title("Export wallpaper")
+                        .save_file(),
+                )
+            }
+            FileAction::AddImage { .. } | FileAction::PickTexture { .. } => pollster::block_on(
+                rfd::AsyncFileDialog::new()
+                    .add_filter("Images & SVG", &["png", "jpg", "jpeg", "webp", "svg"])
+                    .set_title("Choose image")
+                    .pick_file(),
+            ),
+        };
+        let _ = tx.send((action, handle.map(|file| file.path().to_path_buf())));
+    });
+    rx
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_blocking_file_dialog(action: &FileAction) -> Option<PathBuf> {
+    match action {
+        FileAction::Open => rfd::FileDialog::new()
+            .add_filter("Wallpaper project", &["json"])
+            .set_title("Open wallpaper project")
+            .pick_file(),
+        FileAction::Save { default_name } => rfd::FileDialog::new()
+            .add_filter("Wallpaper project", &["json"])
+            .set_file_name(default_name)
+            .set_title("Save wallpaper project")
+            .save_file(),
+        FileAction::Export { png } => {
+            let ext = if *png { "png" } else { "jpg" };
+            rfd::FileDialog::new()
+                .add_filter(if *png { "PNG image" } else { "JPEG image" }, &[ext])
+                .set_file_name(format!("wallpaper.{ext}"))
+                .set_title("Export wallpaper")
+                .save_file()
+        }
+        FileAction::AddImage { .. } | FileAction::PickTexture { .. } => rfd::FileDialog::new()
+            .add_filter("Images & SVG", &["png", "jpg", "jpeg", "webp", "svg"])
+            .set_title("Choose image")
+            .pick_file(),
+    }
+}
+
 impl StudioApp {
     /// Applies a pending Light/Dark theme switch from the shared state.
     fn sync_theme(&mut self) {
@@ -2800,6 +2890,94 @@ impl StudioApp {
         self.shared.borrow_mut().ui_dirty = false;
     }
 
+    fn request_file_action(&mut self, action: FileAction) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.pending_dialog.is_none() {
+                self.pending_dialog = Some(spawn_file_dialog(action));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Some(path) = run_blocking_file_dialog(&action) {
+                self.apply_file_action(action, path);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_dialog(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = self.pending_dialog.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((action, Some(path))) => {
+                self.pending_dialog = None;
+                self.apply_file_action(action, path);
+            }
+            Ok((_, None)) => self.pending_dialog = None,
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.pending_dialog = None,
+        }
+    }
+
+    fn apply_file_action(&mut self, action: FileAction, path: PathBuf) {
+        match action {
+            FileAction::Open => {
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| Project::from_json_str(&s))
+                {
+                    Ok(mut p) => {
+                        wp_assets::refresh_device_info_layers(&mut p);
+                        self.page = Page::Editor;
+                        let mut s = self.shared.borrow_mut();
+                        s.project = p;
+                        s.selected = 0;
+                        s.playing = false;
+                        s.preview_time = 0.0;
+                        s.play_accum = 0.0;
+                        s.picker = None;
+                        s.ui_dirty = true;
+                        s.render_dirty = true;
+                        s.status = format!("Opened {}", path.display());
+                    }
+                    Err(e) => self.set_status(format!("Open failed: {e}")),
+                }
+            }
+            FileAction::Save { .. } => {
+                let json = self.shared.borrow().project.to_json_pretty();
+                match std::fs::write(&path, json) {
+                    Ok(()) => self.set_status(format!("Saved {}", path.display())),
+                    Err(e) => self.set_status(format!("Save failed: {e}")),
+                }
+            }
+            FileAction::Export { .. } => {
+                self.export_to(&path);
+            }
+            FileAction::AddImage { logo } => {
+                let mut s = self.shared.borrow_mut();
+                let mut layer = Layer::image(if logo { "logo" } else { "image" });
+                layer.texture_path = path.to_string_lossy().to_string();
+                s.project.add_layer(layer);
+                s.selected = s.project.layers.len() - 1;
+                s.picker = None;
+                s.ui_dirty = true;
+                s.render_dirty = true;
+                s.status = format!("Added {}", path.display());
+            }
+            FileAction::PickTexture { idx } => {
+                let mut s = self.shared.borrow_mut();
+                if let Some(l) = s.project.layers.get_mut(idx) {
+                    l.texture_path = path.to_string_lossy().to_string();
+                }
+                s.ui_dirty = true;
+                s.render_dirty = true;
+            }
+        }
+    }
+
     fn handle_requests(&mut self) {
         let Some(req) = self.shared.borrow_mut().pending.take() else {
             return;
@@ -2870,62 +3048,16 @@ impl StudioApp {
                 s.menu_action = None;
                 s.ui_dirty = true;
             }
-            Request::Open => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Wallpaper project", &["json"])
-                    .set_title("Open wallpaper project")
-                    .pick_file()
-                {
-                    match std::fs::read_to_string(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|s| Project::from_json_str(&s))
-                    {
-                        Ok(mut p) => {
-                            wp_assets::refresh_device_info_layers(&mut p);
-                            self.page = Page::Editor;
-                            let mut s = self.shared.borrow_mut();
-                            s.project = p;
-                            s.selected = 0;
-                            s.playing = false;
-                            s.preview_time = 0.0;
-                            s.play_accum = 0.0;
-                            s.picker = None;
-                            s.ui_dirty = true;
-                            s.render_dirty = true;
-                            s.status = format!("Opened {}", path.display());
-                        }
-                        Err(e) => self.set_status(format!("Open failed: {e}")),
-                    }
-                }
-            }
+            Request::Open => self.request_file_action(FileAction::Open),
             Request::Save => {
                 let default_name = {
                     let s = self.shared.borrow();
                     default_save_filename(&s.project)
                 };
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Wallpaper project", &["json"])
-                    .set_file_name(&default_name)
-                    .set_title("Save wallpaper project")
-                    .save_file()
-                {
-                    let json = self.shared.borrow().project.to_json_pretty();
-                    match std::fs::write(&path, json) {
-                        Ok(()) => self.set_status(format!("Saved {}", path.display())),
-                        Err(e) => self.set_status(format!("Save failed: {e}")),
-                    }
-                }
+                self.request_file_action(FileAction::Save { default_name });
             }
             Request::Export(png) => {
-                let ext = if png { "png" } else { "jpg" };
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter(if png { "PNG image" } else { "JPEG image" }, &[ext])
-                    .set_file_name(format!("wallpaper.{ext}"))
-                    .set_title("Export wallpaper")
-                    .save_file()
-                {
-                    self.export_to(&path);
-                }
+                self.request_file_action(FileAction::Export { png });
             }
             Request::SetWallpaper => {
                 let path = wallpaper_output_path();
@@ -2943,35 +3075,10 @@ impl StudioApp {
                 }
             }
             Request::AddImage(logo) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Images & SVG", &["png", "jpg", "jpeg", "webp", "svg"])
-                    .set_title("Choose image")
-                    .pick_file()
-                {
-                    let mut s = self.shared.borrow_mut();
-                    let mut layer = Layer::image(if logo { "logo" } else { "image" });
-                    layer.texture_path = path.to_string_lossy().to_string();
-                    s.project.add_layer(layer);
-                    s.selected = s.project.layers.len() - 1;
-                    s.picker = None;
-                    s.ui_dirty = true;
-                    s.render_dirty = true;
-                    s.status = format!("Added {}", path.display());
-                }
+                self.request_file_action(FileAction::AddImage { logo });
             }
             Request::PickTexture(idx) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Images & SVG", &["png", "jpg", "jpeg", "webp", "svg"])
-                    .set_title("Choose image")
-                    .pick_file()
-                {
-                    let mut s = self.shared.borrow_mut();
-                    if let Some(l) = s.project.layers.get_mut(idx) {
-                        l.texture_path = path.to_string_lossy().to_string();
-                    }
-                    s.ui_dirty = true;
-                    s.render_dirty = true;
-                }
+                self.request_file_action(FileAction::PickTexture { idx });
             }
         }
     }
@@ -3641,6 +3748,8 @@ impl AppLogic for StudioApp {
         }
 
         // 2. Pending high-level requests (dialogs / export).
+        #[cfg(target_os = "linux")]
+        self.poll_dialog();
         self.handle_requests();
 
         // 3. Playback time advance (fixed 30fps step).
@@ -3908,6 +4017,12 @@ impl AppLogic for StudioApp {
     }
 
     fn needs_frame(&self) -> bool {
+        // Keep frames (and compositor ping replies) flowing while a worker
+        // thread's file chooser is open.
+        #[cfg(target_os = "linux")]
+        if self.pending_dialog.is_some() {
+            return true;
+        }
         if self.page == Page::Home {
             return !self.thumbnails_uploaded || self.shared.borrow().ui_dirty;
         }

@@ -28,3 +28,4 @@ igui_backend_wgpu.workspace = true
 
 rfd.workspace = true
 serde_json.workspace = true
+pollster.workspace = true

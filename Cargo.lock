@@ -3612,6 +3612,7 @@ dependencies = [
  "igui_theme",
  "igui_ui",
  "igui_winit",
+ "pollster",
  "rfd",
  "serde_json",
  "wp_assets",
